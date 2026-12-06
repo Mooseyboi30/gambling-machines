@@ -1,0 +1,599 @@
+--@name Casino Chip Trader
+--@author Maxwell the cat
+--@shared
+-- Place flat on the floor and freeze. All casino chips must have the same owner.
+-- Spawn exactly one chip_trader.txt first. $1 = 1 shared casino chip.
+-- Buy/cash out at the trader; E opens controls, Up/Down adjusts by 50.
+-- Shared balances save locally on the chip owner's computer. No server addon.
+-- Trader reloads preserve live reservations; server restarts refund unfinished stakes.
+local CHIP_VERSION = "3.8"
+local SCALE = 1
+local function corners(x1,y1,z1,x2,y2,z2)
+    local out={};for _,z in ipairs({z1,z2}) do for _,y in ipairs({y1,y2}) do for _,x in ipairs({x1,x2}) do out[#out+1]=Vector(x,y,z)*SCALE end end end;return out
+end
+
+if SERVER then
+-- Frozen server collision follows the visible counter, without hiding its mesh.
+local counterCollision=nil
+local nextCollisionAttempt=0
+timer.create("casino_trader_collision",0.5,0,function()
+    if isValid(counterCollision) or timer.curtime()<nextCollisionAttempt then return end
+    if prop.canSpawn and not prop.canSpawn() then return end
+    local created
+    local ok,err=pcall(function()
+        local hulls={
+            corners(-43,-29,0,43,0,34),
+            corners(-45,-32,34,45,0,38),
+            corners(15,-10,38,17,-7,70),
+            corners(-16,-10,54,28,-7,83)
+        }
+        created=prop.createCustom(chip():getPos(),chip():getAngles(),hulls,true)
+        created:setNoDraw(true);created:setParent(chip());counterCollision=created
+    end)
+    if not ok then
+        if isValid(created) then created:remove() end
+        nextCollisionAttempt=timer.curtime()+3
+        print("Counter collision is waiting for spawn permission/quota: "..tostring(type(err)=="table" and err.message or err))
+    end
+end)
+hook.add("removed","casino_trader_collision_cleanup",function()
+    if isValid(counterCollision) then counterCollision:remove() end
+end)
+
+local accounts,locks,cooldowns,risks={},{},{},{}
+-- The banker owns the local save. Never accept ledgers or save ACKs from guests.
+local storageReady,storageLoaded,storageError=false,false,"Waiting for the host's local save."
+local revision,receipts,tableSessions,tableKeys=0,{},{},{}
+local waiting,afterSave,lastTransmission=nil,nil,-10
+local loading=false
+local serverID=game.getIPAddress()
+local writer=tostring(os.time())..":"..tostring(timer.systime())..":"..tostring(math.random())
+local function natural(n) return type(n)=="number" and n==n and n>=0 and n<=1000000000 and n%1==0 end
+local function tableKey(ent)
+    if not tableKeys[ent] then tableKeys[ent]=ent:entIndex()..":"..ent:getCreationID() end
+    return tableKeys[ent]
+end
+local function sessionOf(ent)
+    local ok,replies=pcall(hook.runRemote,ent,"maxwell_casino_table_session_v2")
+    return ok and replies[1] and replies[1][1] and replies[1][1].session
+end
+local function snapshot()
+    local data={schema=2,revision=revision,writer=writer,owner=owner():getSteamID64(),server=serverID,accounts={},locks={},receipts=receipts}
+    for id,a in pairs(accounts) do data.accounts[id]={balance=a.balance,owed=a.owed,transfer=a.transfer} end
+    for ent,held in pairs(locks) do
+        if isValid(ent) then
+            data.locks[#data.locks+1]={index=ent:entIndex(),creation=ent:getCreationID(),session=tableSessions[ent],players=held,risk=risks[ent] or 0}
+        else for id,n in pairs(held) do data.accounts[id].balance=data.accounts[id].balance+n end end
+    end
+    return json.encode(data)
+end
+local function transmit()
+    if not waiting or not isValid(owner()) or timer.curtime()-lastTransmission<(#waiting>6000 and 15 or 2) then return end
+    if net.getBytesLeft()<math.min(#waiting,6000)+256 then return end
+    lastTransmission=timer.curtime()
+    pcall(function()
+        net.start("casino_local_write_v3");net.writeString(writer);net.writeUInt(revision,32)
+        net.writeBool(#waiting<=6000)
+        if #waiting<=6000 then net.writeString(waiting) else net.writeStream(waiting) end
+        net.send(owner())
+    end)
+end
+local function save(callback)
+    assert(storageLoaded and not waiting,"A local save is already pending")
+    revision=revision+1;storageReady=false;storageError="Saving casino chips on the host's computer..."
+    afterSave=callback;waiting=snapshot();lastTransmission=-10;transmit()
+end
+local function restore(raw)
+    -- Preserve SteamID64 object keys exactly; default conversion rounds 64-bit IDs.
+    local data=json.decode(raw,true)
+    assert(type(data)=="table" and data.schema==2 and natural(data.revision) and data.owner==owner():getSteamID64() and data.server==serverID,"Wrong server/owner or invalid local ledger")
+    assert(type(data.accounts)=="table" and type(data.locks)=="table" and type(data.receipts)=="table","Invalid saved casino data")
+    revision=data.revision
+    for id,a in pairs(data.accounts) do
+        assert(type(id)=="string" and natural(a.balance) and natural(a.owed),"Invalid saved balance")
+        if a.transfer then assert((a.transfer.kind=="buy" or a.transfer.kind=="payout") and natural(a.transfer.amount),"Invalid transfer journal") end
+        accounts[id]={balance=a.balance,owed=a.owed,transfer=a.transfer,notice="Restored chips from the host's computer."}
+    end
+    for _,entry in ipairs(data.locks) do
+        assert(natural(entry.index) and natural(entry.creation) and type(entry.players)=="table" and natural(entry.risk),"Invalid saved reservation")
+        for id,n in pairs(entry.players) do assert(accounts[id] and natural(n),"Invalid reserved chips") end
+        local ent=entity(entry.index)
+        if isValid(ent) and ent:getCreationID()==entry.creation and type(entry.session)=="string" and sessionOf(ent)==entry.session then
+            locks[ent]=entry.players;risks[ent]=entry.risk;tableSessions[ent]=entry.session
+            local key=tableKey(ent);receipts[key]=data.receipts[key]
+        else for id,n in pairs(entry.players) do accounts[id].balance=accounts[id].balance+n end end
+    end
+end
+net.receive("casino_local_hello_v3",function(_,p)
+    if p~=owner() then return end
+    if waiting then transmit();return end
+    if storageLoaded then return end
+    net.start("casino_local_load_v3");net.writeString(writer);net.writeString(serverID);net.send(p)
+end)
+net.receive("casino_local_restore_v3",function(_,p)
+    if p~=owner() or storageLoaded or loading then return end
+    local nonce=net.readString();if nonce~=writer then return end
+    loading=true
+    local function complete(raw)
+        loading=false
+        if storageLoaded then return end
+        if type(raw)~="string" or #raw==0 then storageError="Local save transfer interrupted; waiting to retry.";return end
+        local ok,err=pcall(function()
+            if raw~="EMPTY" then restore(raw) end
+            storageLoaded=true;save()
+        end)
+        if not ok then storageReady=false;storageError="Local casino save could not load: "..tostring(err);print(storageError) end
+    end
+    if net.readBool() then complete(net.readString()) else
+        local ok=pcall(net.readStream,complete)
+        if not ok then loading=false;storageError="Local save transfer busy; waiting to retry." end
+    end
+end)
+net.receive("casino_local_ack_v3",function(_,p)
+    if p~=owner() then return end
+    local nonce=net.readString();local version=net.readUInt(32);local success=net.readBool()
+    if nonce~=writer or version~=revision or not waiting then return end
+    if not success then storageError="Local save not confirmed; retrying. Check the host's save message/file permissions.";return end
+    waiting=nil;storageReady=true;storageError=nil
+    local callback=afterSave;afterSave=nil
+    if callback then callback() end
+end)
+timer.create("casino_local_retry_v2",2,0,function() if waiting then transmit() end end)
+
+local api=(economy and economy.requestMoney and economy.giveMoney and economy.canAfford and economy)
+    or (darkrp and darkrp.requestMoney and darkrp.giveMoney and darkrp.canAfford and darkrp)
+local function account(p)
+    local id=p:getSteamID64();local a=accounts[id]
+    if not a then a={balance=0,owed=0,notice="Welcome. $1 buys one casino chip."};accounts[id]=a end
+    a.player=p;return a
+end
+local function covered(extra,requester)
+    if not api then return false end
+    local n=extra or 0
+    for _,a in pairs(accounts) do n=n+a.balance+a.owed end
+    for _,held in pairs(locks) do for _,v in pairs(held) do n=n+v end end
+    for ent,v in pairs(risks) do if ent~=requester and isValid(ent) then n=n+v end end
+    local ok,yes=pcall(api.canAfford,owner(),n);return ok and yes
+end
+local function near(p) return isValid(p) and p:isAlive() and (p:getPos()-chip():getPos()):getLength()<180 end
+local function send(p)
+    local a=account(p);local reviews={}
+    if p==owner() then for id,v in pairs(accounts) do if v.transfer and not v.pending and not v.paying then
+        reviews[#reviews+1]={id=id,kind=v.transfer.kind,amount=v.transfer.amount}
+    end end end
+    local notice=not storageReady and storageError or (a.transfer and not a.pending and not a.paying and "Wallet transfer of $"..a.transfer.amount.." needs host review." or a.notice)
+    net.start("casino_trader_state");net.writeTable({balance=a.balance,owed=a.owed,pending=a.pending~=nil,notice=notice,available=api~=nil and storageReady,persistent=storageReady,reviews=reviews});net.send(p)
+end
+local function payout(a)
+    if not storageReady or a.transfer or a.owed<=0 or not api or not isValid(a.player) then return end
+    local amount=a.owed;a.paying=true;a.transfer={kind="payout",amount=amount}
+    save(function()
+        local ok,paid=pcall(function()
+            if a.player==owner() then return true end
+            if not isValid(a.player) or not api.canAfford(owner(),amount) then return false end
+            if api.canGiveMoney and not api.canGiveMoney() then return false end
+            return api.giveMoney(a.player,amount)~=false
+        end)
+        a.paying=false
+        if ok and paid then a.owed=a.owed-amount;a.transfer=nil;a.notice="Paid $"..amount.." to your wallet."
+        elseif ok then a.transfer=nil;a.notice="Cash-out waiting: $"..amount..". The host needs funds/payment permission."
+        else a.notice="Wallet transfer needs host review; automatic retry stopped." end
+        save()
+    end)
+end
+hook.add("remote","casino_bank",function(sender,senderOwner,protocol,action,p,amount,token)
+    if protocol~="maxwell_casino_v1" or senderOwner~=owner() or not isValid(sender) then return end
+    if action=="discover" then return {bank=chip(),owner=owner()} end
+    local key=tableKey(sender);local receipt=receipts[key]
+    if token and receipt and receipt.token==token then
+        if waiting then return {pending=true} end
+        return receipt.response
+    end
+    if not storageReady then return {pending=true,error=storageError} end
+    if action=="checkpoint" then
+        if type(p)~="table" or not locks[sender] then return {ok=false} end
+        local held=locks[sender];local changed=false
+        for id,n in pairs(p) do if held[id]==nil or not natural(n) then return {ok=false} end;if held[id]~=n then changed=true end end
+        for id in pairs(held) do if p[id]==nil then return {ok=false} end end
+        if not changed then return {ok=true} end
+        if type(token)~="string" then return {ok=false} end
+        locks[sender]=p;receipts[key]={token=token,response={ok=true}};save();return {pending=true}
+    end
+    local a,id
+    if type(p)=="string" then id=p;a=accounts[id]
+    elseif isValid(p) and p:isPlayer() then id=p:getSteamID64();a=account(p) end
+    if not a then return {ok=false} end
+    if action=="balance" then return {ok=true,balance=a.balance,covered=not a.transfer and covered(0)} end
+    if not natural(amount) or amount>100000000 then return {ok=false} end
+    if action=="cover" then local yes=covered(amount,sender);if yes then risks[sender]=amount end;return {ok=yes} end
+    if type(token)~="string" or #token>128 then return {ok=false} end
+    locks[sender]=locks[sender] or {};local held=locks[sender]
+    if not tableSessions[sender] then tableSessions[sender]=sessionOf(sender) end
+    if not tableSessions[sender] then return {ok=false} end
+    if action=="take" then
+        if a.pending or a.transfer or a.owed>0 or amount>a.balance or not covered(0,sender) then return {ok=false,balance=a.balance} end
+        a.balance=a.balance-amount;held[id]=(held[id] or 0)+amount
+    elseif action=="return" then
+        if held[id]==nil then return {ok=false} end
+        a.balance=a.balance+amount;held[id]=nil
+    else return {ok=false} end
+    receipts[key]={token=token,response={ok=true,balance=a.balance}};save();return {pending=true}
+end)
+net.receive("casino_trader_action",function(_,p)
+    if not near(p) or timer.curtime()<(cooldowns[p] or 0) then return end
+    cooldowns[p]=timer.curtime()+0.25
+    local action=net.readString();local amount=net.readUInt(24);local target=net.readString();local a=account(p)
+    if not storageReady then send(p);return end
+    if (action=="resolve_paid" or action=="resolve_unpaid") and p==owner() then
+        local claim=accounts[target]
+        if claim and claim.transfer and not claim.pending and not claim.paying then
+            if action=="resolve_paid" then
+                if claim.transfer.kind=="buy" then claim.balance=claim.balance+claim.transfer.amount
+                else claim.owed=claim.owed-claim.transfer.amount end
+            end
+            claim.transfer=nil;claim.notice="Host reviewed the interrupted wallet transfer.";save()
+        end
+        send(p);return
+    end
+    if a.transfer and not a.pending then send(p);return end
+    if action=="buy" and not a.pending and a.owed==0 then
+        if not api then a.notice="Server economy API unavailable."
+        elseif amount<50 or amount>10000 or amount%50~=0 or a.balance+amount>100000 then a.notice="Choose 50-10,000 in steps of 50. Balance limit 100,000."
+        else
+            local marker={};a.pending=marker;a.transfer={kind="buy",amount=amount}
+            save(function()
+                local function finish(paid)
+                    if a.pending~=marker then return end
+                    a.pending=nil;a.transfer=nil
+                    if paid then a.balance=a.balance+amount;a.notice="Bought "..amount.." casino chips."
+                    else a.notice="Purchase cancelled." end
+                    -- Serialize callbacks behind any save already in flight.
+                    a.dirty=true
+                end
+                local ok=pcall(function()
+                    if p==owner() then finish(covered(amount));return end
+                    if not api.canAfford(p,amount) or (api.canMakeMoneyRequest and not api.canMakeMoneyRequest(p)) then finish(false);return end
+                    a.notice="Confirm the server payment prompt."
+                    api.requestMoney(p,amount,"Casino chips: "..amount,function() finish(true) end,function() finish(false) end)
+                end)
+                if not ok then a.pending=nil;a.notice="Payment needs host review.";a.dirty=true end
+            end)
+        end
+    elseif action=="cashout" and not a.pending then
+        a.owed=a.owed+a.balance;a.balance=0;save(function() payout(a) end)
+    end
+    send(p)
+end)
+timer.create("casino_cashout_retry",0.5,0,function()
+    if not storageReady then return end
+    local dirty=false
+    for _,a in pairs(accounts) do if a.dirty then a.dirty=nil;dirty=true end end
+    if dirty then save();return end
+    for _,a in pairs(accounts) do if a.owed>0 and not a.transfer then payout(a);if not storageReady then return end end end
+end)
+timer.create("casino_orphans",2,0,function()
+    if not storageReady then return end
+    local changed=false
+    for ent,held in pairs(locks) do if not isValid(ent) then
+        for id,n in pairs(held) do accounts[id].balance=accounts[id].balance+n end
+        locks[ent]=nil;risks[ent]=nil;tableSessions[ent]=nil;receipts[tableKey(ent)]=nil;changed=true
+    end end
+    if changed then save() end
+end)
+
+    return
+end
+-- Mesh primitives shared by the table and trader. All geometry is chip-local.
+local visuals={}
+-- Use a painted palette, as the poker table does. UnlitGeneric can ignore
+-- vertex colors after its render flags are cleared/recomputed on some builds.
+local paletteTarget="casino_mesh_palette_v1"
+local palette,paletteSlots,paletteDirty={},{},true
+render.createRenderTarget(paletteTarget)
+local function vertex(p,color,u,v)
+    if u==nil then
+        local key=color.r*65536+color.g*256+color.b
+        local slot=paletteSlots[key]
+        if not slot then slot=#palette;palette[slot+1]=color;paletteSlots[key]=slot;paletteDirty=true end
+        u=(slot%16+0.5)/16;v=(math.floor(slot/16)+0.5)/16
+    end
+    return {pos=p*SCALE,color=color,normal=Vector(0,0,1),u=u,v=v or 0}
+end
+hook.add("renderoffscreen","casino_mesh_palette",function()
+    if not paletteDirty then return end
+    render.selectRenderTarget(paletteTarget);render.clear(Color(255,255,255))
+    for i,color in ipairs(palette) do
+        local slot=i-1;render.setColor(Color(color.r,color.g,color.b,255));render.drawRect(slot%16*64,math.floor(slot/16)*64,64,64)
+    end
+    render.selectRenderTarget();paletteDirty=false
+end)
+local function quad(out,a,b,c,d,color)
+    for _,p in ipairs({a,b,c,a,c,d,d,c,b,d,b,a}) do out[#out+1]=vertex(p,color) end
+    if coroutine.running() and #out%768==0 then coroutine.yield() end
+end
+local function box(out,x1,y1,z1,x2,y2,z2,color)
+    local p={Vector(x1,y1,z1),Vector(x2,y1,z1),Vector(x2,y2,z1),Vector(x1,y2,z1),Vector(x1,y1,z2),Vector(x2,y1,z2),Vector(x2,y2,z2),Vector(x1,y2,z2)}
+    for _,f in ipairs({{1,4,3,2},{5,6,7,8},{1,2,6,5},{2,3,7,6},{3,4,8,7},{4,1,5,8}}) do quad(out,p[f[1]],p[f[2]],p[f[3]],p[f[4]],color) end
+end
+local function opaque(mat)
+    -- Clear material.create's inherited render flags before enabling mesh colors.
+    -- Depth writes must stay enabled so the worker/props cannot show through.
+    mat:setInt("$flags",0);mat:setInt("$translucent",0);mat:setInt("$vertexalpha",0)
+    mat:setInt("$ignorez",0);mat:setInt("$alphatest",0);mat:setInt("$nocull",1)
+end
+local solid=material.create("UnlitGeneric")
+solid:setTextureRenderTarget("$basetexture",paletteTarget);opaque(solid)
+solid:setInt("$vertexcolor",0);solid:recompute()
+local function show(vertices,mat,threaded)
+    local geometry,obj
+    local ok,err=pcall(function()
+        -- Check hologram capacity before allocating a mesh. Retry without leaks.
+        obj=hologram.create(chip():getPos(),chip():getAngles(),"models/holograms/cube.mdl",Vector(1,1,1)):toHologram()
+        obj:setNoDraw(true);obj:setParent(chip());obj:setLocalPos(Vector());obj:setLocalAngles(Angle(0,-90,0))
+        obj:setRenderBounds(Vector(-100,-100,-5)*SCALE,Vector(100,100,110)*SCALE)
+        geometry=mesh.createFromTable(vertices,threaded)
+        obj:setMeshMaterial(mat or solid);obj:setMesh(geometry);obj:suppressEngineLighting(true);obj:setNoDraw(false)
+    end)
+    if not ok then
+        if isValid(obj) then obj:remove() end
+        if geometry then geometry:destroy() end
+        error(err)
+    end
+    visuals[#visuals+1]=obj;return obj
+end
+local surfaceMaterials={}
+local function surface(target,a,b,c,d)
+    local mat=surfaceMaterials[target]
+    if not mat then
+        render.createRenderTarget(target)
+        mat=material.create("UnlitGeneric");mat:setTextureRenderTarget("$basetexture",target);opaque(mat);mat:recompute()
+        surfaceMaterials[target]=mat
+    end
+    local white=Color(255,255,255)
+    local p={vertex(a,white,0,0),vertex(b,white,0,1),vertex(c,white,1,1),vertex(d,white,1,0)}
+    return show({p[1],p[2],p[3],p[1],p[3],p[4],p[3],p[2],p[1],p[4],p[3],p[1]},mat)
+end
+hook.add("removed","casino_visual_cleanup",function() for _,v in ipairs(visuals) do if isValid(v) then v:remove() end end end)
+
+-- One shared value balance; denominations make change without conversion fees.
+local CasinoChips={
+    {value=50,name="White",color=Color(232,229,211)},
+    {value=100,name="Red",color=Color(188,47,54)},
+    {value=500,name="Green",color=Color(34,151,91)},
+    {value=1000,name="Blue",color=Color(45,103,193)},
+    {value=5000,name="Purple",color=Color(137,65,177)}
+}
+local chipFont=render.createFont("Roboto",18,700)
+function CasinoChips.breakdown(value)
+    local counts={};local left=math.max(0,math.floor(value or 0))
+    for i=#CasinoChips,1,-1 do local d=CasinoChips[i];counts[i]=math.floor(left/d.value);left=left%d.value end
+    return counts,left
+end
+function CasinoChips.draw(x,y,r,d,label)
+    render.setColor(Color(5,12,14,190));render.drawFilledCircle(x+2,y+3,r+1)
+    render.setColor(d.color);render.drawFilledCircle(x,y,r)
+    render.setColor(Color(248,241,215))
+    for i=0,7 do local a=i*math.pi/4;render.drawFilledCircle(x+math.cos(a)*(r-3),y+math.sin(a)*(r-3),2) end
+    render.setColor(Color(18,26,33));render.drawFilledCircle(x,y,r*0.66)
+    render.setFont(chipFont);render.setColor(Color(255,244,214));render.drawText(x,y-10,tostring(label or d.value),1)
+end
+function CasinoChips.legend(x,y,spacing,value)
+    local counts,change=CasinoChips.breakdown(value)
+    for i,d in ipairs(CasinoChips) do
+        local px=x+(i-1)*spacing;CasinoChips.draw(px,y,24,d)
+        render.setFont(chipFont);render.setColor(Color(237,226,199));render.drawText(px,y+30,d.name.." x"..counts[i],1)
+    end
+    return change
+end
+function CasinoChips.stack(out,x,y,z,d,count,quad)
+    for level=0,count-1 do
+        local low,high=z+level*0.5,z+level*0.5+0.45
+        for i=1,16 do
+            local a,b=(i-1)*math.pi/8,i*math.pi/8
+            local ax,ay=x+2.8*math.cos(a),y+2.8*math.sin(a)
+            local bx,by=x+2.8*math.cos(b),y+2.8*math.sin(b)
+            quad(out,Vector(ax,ay,low),Vector(bx,by,low),Vector(bx,by,high),Vector(ax,ay,high),i%4==0 and Color(242,233,211) or d.color)
+            quad(out,Vector(x,y,high),Vector(ax,ay,high),Vector(bx,by,high),Vector(x,y,high),d.color)
+        end
+    end
+end
+
+
+-- Only the chip owner reads/writes the casino ledger on this computer.
+if player()==owner() then
+    local directory="casino_balances"
+    local paths,nonce,ready,receiving=nil,nil,false,false
+    local function validate(raw)
+        local d=json.decode(raw,true)
+        assert(type(d)=="table" and d.schema==2 and type(d.revision)=="number" and d.revision>=0 and d.revision%1==0,"Invalid local save")
+        assert(d.owner==owner():getSteamID64() and d.server==game.getIPAddress(),"Save belongs to a different casino")
+        assert(type(d.accounts)=="table" and type(d.locks)=="table" and type(d.receipts)=="table","Invalid local ledger")
+        return d
+    end
+    local function latest()
+        local best,version,found=nil,-1,false
+        for _,path in ipairs(paths) do if file.exists(path) then
+            found=true
+            local ok,raw,data=pcall(function() local raw=file.read(path);return raw,validate(raw) end)
+            if ok and data.revision>version then best=raw;version=data.revision end
+        end end
+        assert(not found or best,"Casino saves exist but could not be read. Refusing to replace them with an empty bank.")
+        return best,version
+    end
+    timer.create("casino_local_hello_v2",2,0,function()
+        if not hasPermission("file.read") or not hasPermission("file.write") or not hasPermission("file.exists") then return end
+        net.start("casino_local_hello_v3");net.send()
+    end)
+    net.receive("casino_local_load_v3",function()
+        nonce=net.readString();local server=net.readString()
+        if server~=game.getIPAddress() then return end
+        local key=server:gsub("[^%w_-]","_").."_"..owner():getSteamID64()
+        paths={directory.."/"..key.."_a.json",directory.."/"..key.."_b.json"}
+        local ok,raw=pcall(function() file.createDir(directory);return latest() end)
+        if not ok then print("Local casino restore: "..tostring(raw));return end
+        local data=raw or "EMPTY"
+        ready=true;net.start("casino_local_restore_v3");net.writeString(nonce);net.writeBool(#data<=6000)
+        if #data<=6000 then net.writeString(data) else net.writeStream(data) end
+        net.send()
+    end)
+    net.receive("casino_local_write_v3",function()
+        local writer=net.readString();local version=net.readUInt(32)
+        if receiving then return end;receiving=true
+        local function complete(raw)
+            receiving=false
+            if not ready or writer~=nonce then return end
+            if type(raw)~="string" or #raw==0 then
+                print("Local casino save transfer interrupted; existing files are unchanged. Retrying...")
+                net.start("casino_local_ack_v3");net.writeString(writer);net.writeUInt(version,32);net.writeBool(false);net.send();return
+            end
+            local ok,err=pcall(function()
+                assert(#raw<=4000000,"Casino save exceeds the 4 MB limit")
+                local data=validate(raw);assert(data.revision==version and data.writer==writer,"Save revision mismatch")
+                local previous,oldVersion=latest()
+                if oldVersion==version and previous==raw then return end
+                assert((oldVersion==-1 and version==1) or oldVersion==version-1,"Another trader changed the local save. Use exactly one trader.")
+                local path=paths[version%2+1];file.write(path,raw)
+                assert(file.read(path)==raw,"Casino save verification failed")
+            end)
+            if not ok then print("Local casino save: "..tostring(err)) end
+            net.start("casino_local_ack_v3");net.writeString(writer);net.writeUInt(version,32);net.writeBool(ok);net.send()
+        end
+        if net.readBool() then complete(net.readString()) else
+            local ok=pcall(net.readStream,complete)
+            if not ok then complete(nil) end
+        end
+    end)
+end
+
+local permissions={"render.hud","input","enablehud"}
+if player()==owner() then
+    permissions[#permissions+1]="file.read";permissions[#permissions+1]="file.write";permissions[#permissions+1]="file.exists"
+end
+setupPermissionRequest(permissions,"Casino trader and local chip-balance saves",true)
+local state,opened,lastWatch={},false,0
+local amount=500
+local denomination=3
+local reviewIndex,reviewConfirm,reviewUntil=1,nil,0
+local function nearby() return (player():getPos()-chip():getPos()):getLength()<180 end
+local function command(action)
+    local review=state.reviews and state.reviews[reviewIndex]
+    net.start("casino_trader_action");net.writeString(action);net.writeUInt(amount,24);net.writeString(review and review.id or "");net.send()
+end
+net.receive("casino_trader_state",function() state=net.readTable() end)
+local guy,built=nil,false
+hook.add("think","trader_setup",function()
+    if not nearby() then if opened then opened=false;pcall(enableHud,player(),false) end;return end
+    if timer.curtime()>lastWatch then lastWatch=timer.curtime()+1.5;command("watch") end
+    if built then return end
+    local ok,err=pcall(function()
+        guy=hologram.create(chip():localToWorld(Vector(0,12,0)),chip():localToWorldAngles(Angle(0,-90,0)),"models/barney.mdl",Vector(1,1,1))
+        guy:setParent(chip());visuals[#visuals+1]=guy
+        local idle=guy:lookupSequence("idle_subtle");if idle<0 then idle=guy:lookupSequence("idle01") end
+        if idle>=0 then guy:setAnimation(idle,0,1) end
+        local out={};local wood=Color(61,32,24);local gold=Color(183,139,67)
+        local felt,leather,darkWood=Color(19,91,65),Color(24,29,30),Color(39,21,17)
+        -- A closed six-face mesh pedestal, rather than only a thin front panel.
+        box(out,-43,-29,0,43,0,34,wood);box(out,-45,-32,34,45,0,38,wood)
+        -- Match the poker table's wood, green cloth, dark padded rail and brass.
+        box(out,-41,-28,38.01,41,-3,38.12,felt)
+        box(out,-44,-31,38.01,44,-29,38.28,leather)
+        box(out,-44,-29,38.01,-42,-1,38.28,leather)
+        box(out,42,-29,38.01,44,-1,38.28,leather)
+        box(out,-42,-2.5,38.01,42,-1,38.28,leather)
+        box(out,-41.7,-28.7,38.02,41.7,-28.35,38.16,gold)
+        box(out,-41.7,-28.7,38.02,-41.35,-2.7,38.16,gold)
+        box(out,41.35,-28.7,38.02,41.7,-2.7,38.16,gold)
+        box(out,-41.7,-3,38.02,41.7,-2.7,38.16,gold)
+        -- Recessed-looking front panels with narrow brass frames and wood grain.
+        box(out,-43,-29.12,0,43,0,3,leather)
+        box(out,-43,-29.14,3.2,43,-28.9,3.55,gold)
+        box(out,-43,-29.14,31.5,43,-28.9,31.85,gold)
+        for _,span in ipairs({{-38,-14},{-11,11},{14,38}}) do
+            local x1,x2=span[1],span[2]
+            box(out,x1,-29.16,7,x2,-28.9,28,darkWood)
+            box(out,x1,-29.25,7,x2,-29.12,7.3,gold)
+            box(out,x1,-29.25,27.7,x2,-29.12,28,gold)
+            box(out,x1,-29.25,7,x1+0.3,-29.12,28,gold)
+            box(out,x2-0.3,-29.25,7,x2,-29.12,28,gold)
+            for row=0,13 do
+                local z=8+row*1.35;local grain=Color(48+row%3*3,25+row%2*2,19)
+                quad(out,Vector(x1+1,-29.18,z),Vector(x2-1,-29.18,z+0.15),Vector(x2-1,-29.18,z+0.23),Vector(x1+1,-29.18,z+0.08),grain)
+            end
+        end
+        -- Dealer chip wells and small cloth stitches echo the poker rail detail.
+        for i=0,5 do box(out,-37.7+i*15,-27.5,38.13,-37.35+i*15,-20.5,38.23,gold) end
+        for x=-39,39,3 do box(out,x,-30.1,38.29,x+0.65,-29.9,38.31,Color(190,172,130)) end
+        box(out,15,-10,38,17,-7,70,gold)
+        box(out,-16,-10,54,28,-7,83,gold)
+        box(out,-15,-10.12,55,27,-10,82,leather)
+        for i,d in ipairs(CasinoChips) do CasinoChips.stack(out,-30+(i-1)*15,-24,38.25,d,4,quad) end
+        show(out)
+        surface("casino_trader_screen",Vector(-14,-10.2,81),Vector(-14,-10.2,56),Vector(26,-10.2,56),Vector(26,-10.2,81))
+    end)
+    if ok then built=true else
+        for _,v in ipairs(visuals) do if isValid(v) then v:remove() end end;visuals={}
+        print("Chip trader: "..tostring(type(err)=="table" and err.message or err));hook.remove("think","trader_setup")
+    end
+end)
+hook.add("inputPressed","trader_keys",function(key)
+    if not nearby() then return end
+    if key==KEY.E then
+        local hit=chip():worldToLocal(player():getEyeTrace().HitPos)
+        -- The character is a client hologram: use a viewing ray against his space.
+        local start=chip():worldToLocal(player():getEyePos())
+        local direction=chip():worldToLocal(player():getEyePos()+player():getEyeAngles():getForward())-start
+        local t=math.abs(direction.y)>0.001 and (0-start.y)/direction.y or -1
+        local aim=start+direction*t
+        if (math.abs(hit.x)<49 and hit.y>-36 and hit.y<25 and hit.z>=0 and hit.z<90) or
+            (t>0 and t<180 and math.abs(aim.x)<49 and aim.z>=0 and aim.z<90) then
+            opened=true;pcall(enableHud,player(),true);command("watch")
+        end
+        return
+    end
+    if not opened then return end
+    if key==KEY.UP then amount=math.min(10000,amount+50)
+    elseif key==KEY.DOWN then amount=math.max(50,amount-50)
+    elseif key==KEY.LEFT then denomination=(denomination-2)%#CasinoChips+1;amount=CasinoChips[denomination].value
+    elseif key==KEY.RIGHT then denomination=denomination%#CasinoChips+1;amount=CasinoChips[denomination].value
+    elseif key==KEY.B then command("buy")
+    elseif key==KEY.X then command("cashout")
+    elseif key==KEY.R and player()==owner() then reviewIndex=reviewIndex%math.max(1,#(state.reviews or {}))+1;reviewConfirm=nil
+    elseif (key==KEY.P or key==KEY.U) and player()==owner() and state.reviews and state.reviews[reviewIndex] then
+        local action=key==KEY.P and "resolve_paid" or "resolve_unpaid"
+        if reviewConfirm==action and timer.curtime()<reviewUntil then command(action);reviewConfirm=nil
+        else reviewConfirm=action;reviewUntil=timer.curtime()+5;print("Check the wallet payment first. Press the same key again within 5 seconds to confirm "..action..".") end
+    elseif key==KEY.H then opened=false;pcall(enableHud,player(),false) end
+end)
+local title=render.createFont("Roboto",34,700);local small=render.createFont("Roboto",24,500)
+local function text(x,y,s) render.setColor(Color(240,222,178));render.drawText(x,y,tostring(s)) end
+local function paint(x,y)
+    render.setFont(title);text(x,y,"CASINO CHIP TRADER")
+    render.setFont(small)
+    local lines={"E: talk to the trader", "$1 = 1 chip | Shared with poker and roulette",
+        "Available chips: "..(state.balance or 0),"Purchase: "..amount.." | Up / Down: +/-50",
+        "B: buy chips | Confirm server payment prompt", "X: cash out available chips | H: close",
+        "Left / Right: choose chip value; change is automatic.","Pending cash-out: $"..(state.owed or 0)}
+    for i,s in ipairs(lines) do text(x,y+48+i*40,s) end
+    local s=state.notice or "Connecting...";for row=0,2 do text(x,y+425+row*32,s:sub(row*54+1,row*54+54)) end
+    CasinoChips.legend(x+50,y+560,127,state.balance or 0)
+    local review=state.reviews and state.reviews[reviewIndex]
+    if player()==owner() and review then
+        render.setFont(small);text(x,y+640,"Review "..review.id.." "..review.kind.." $"..review.amount)
+        text(x,y+674,"R next | P paid / U unpaid | Repeat to confirm")
+    end
+end
+hook.add("drawhud","trader_hud",function()
+    if not opened or not nearby() then return end
+    local w,h=render.getResolution();local x,y=math.max(8,w-715),math.max(8,h/2-325)
+    render.setColor(Color(10,22,28,245));render.drawRoundedBox(10,x,y,700,state.reviews and #state.reviews>0 and 735 or 650);paint(x+18,y+14)
+end)
+local nextPaint=0
+hook.add("removed","trader_hud_cleanup",function() if opened then pcall(enableHud,player(),false) end end)
+hook.add("renderoffscreen","trader_screen",function()
+    if not built or not nearby() or timer.curtime()<nextPaint then return end;nextPaint=timer.curtime()+0.2
+    render.selectRenderTarget("casino_trader_screen");render.clear(Color(10,22,28));paint(30,40)
+    render.setFont(small);text(30,790,state.persistent and "Balances saved on the host's computer." or "Waiting for the host's local save. Trading is paused.")
+    text(30,840,"Server restarts return unfinished table reservations.")
+    render.selectRenderTarget()
+end)
+

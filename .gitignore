@@ -1,0 +1,6 @@
+Backups/
+artifacts/
+local/
+*.bak
+arcade_history_*.json
+casino_balances/

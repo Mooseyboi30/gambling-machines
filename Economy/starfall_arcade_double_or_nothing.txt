@@ -1,0 +1,1751 @@
+--@name Arcade - Double or Nothing [Economy]
+--@author Maxwell the cat
+--@shared
+
+-- Place flat on the floor facing local -Y, or link a Starfall screen manually.
+-- Press E to buy in, time DOUBLE inside the blue zone, or CASH OUT.
+-- Nine successful doubles pay the jackpot (512x the original stake).
+-- The owner plays a free simulation. Finish paid rounds before reuploading.
+local CHIP_VERSION = "1.0"
+local MACHINE_GAME = 4
+-- Experimental. Enable after checking the server accepts
+-- requestMoneyRange(player, min, max, step, title, onPaid, onCancel)
+-- Success can return the amount directly or use (message, player, amount).
+local ENABLE_RANGE_BETS = false
+-- Edit this marquee message. Supports A-Z, 0-9, spaces, ! ? - . and $.
+-- Set to "" to turn off the marquee.
+local BANNER_TEXT = "DOUBLE OR NOTHING"
+local MACHINE_SCALE = 1
+local CABINET_DEPTH = 0.75
+local function cabinetPoint(x,y,z)
+    return Vector(x,y*CABINET_DEPTH,z)
+end
+local SCREEN_MODEL = "models/cheeze/pcb/pcb4.mdl"
+local PRICE_STEP, PRICE_STOPS = 50, 20
+local PRICES = {}
+for i=1,PRICE_STOPS do PRICES[i]=i*PRICE_STEP end
+local CHANNEL = "arcade_double_or_nothing"
+local JACKPOT_LEVEL, IDLE_CASHOUT = 9, 120
+local function markerPosition(round, now)
+    local phase = (math.max(0, now - round.readyAt) * (0.45 + 0.049 * round.level)) % 2
+    return 1 - math.abs(1 - phase)
+end
+local function targetRadius(round)
+    return 0.100 - 0.006 * round.level
+end
+local function prepareDouble(round, now)
+    round.readyAt = now + 0.65
+    round.target = math.random(24, 76)
+end
+local GAMES = {"SCRATCH", "PLINKO", "SLOTS", "DOUBLE OR NOTHING", "ROULETTE", "BLACKJACK"}
+local MAXIMUM = {10, 8, 16, 2^JACKPOT_LEVEL, 2, 2}
+local DURATIONS = {0, 4.4, 3.6, 2.6, 4.2, 0}
+local BALL_COST, MAX_BALLS = 10, 100
+local function ballSpacing(count)
+    return math.min(0.55, 7.5 / math.max(1, count - 1))
+end
+local PLINKO_PAY = {8, 3, 2, 0.5, 0, 0.5, 2, 3, 8}
+local SYMBOLS = {"CHERRY", "BELL", "BAR", "SEVEN"}
+local SLOT_PAY = {6, 8, 10, 16}
+local COLS, ROWS = 12, 6
+local CW, CH = 144 / COLS, 62 / ROWS
+local function panelOrigin(i)
+    return 32 + ((i - 1) % 3) * 152, 180 + math.floor((i - 1) / 3) * 70
+end
+
+local function roundDuration(round)
+    return DURATIONS[round.game] + (round.game == 2 and (#round.balls - 1) * ballSpacing(#round.balls) or 0)
+end
+-- A short fall, eight upward peg rebounds, then a bounce into the pocket.
+local function plinkoPosition(steps, age)
+    if age < 0 then return nil end
+    local offsets = steps.offsets
+    if not offsets then
+        offsets = {[0]=0}
+        for i=1,8 do offsets[i]=offsets[i-1]+(steps[i] and 24 or -24) end
+        steps.offsets=offsets
+    end
+    local x, rights = 256, (offsets[8]/24+8)/2
+    local pocketX = 62 + rights * 48
+    if age >= DURATIONS[2] then return pocketX, 386 end
+    if age < 0.3 then return 256, 166 + 14 * (age / 0.3)^2 end
+    local hops = (age - 0.3) / 0.45
+    if hops < 8 then
+        local step = math.floor(hops)
+        local t = hops - step
+        x = x + offsets[step]
+        local direction = steps[step + 1] and 1 or -1
+        return x + direction * (24 * t + 4 * math.sin(math.pi * t)),
+            180 + step * 22 + 22 * t - 22 * math.sin(math.pi * t)
+    end
+    local t = math.min(1, (age - 3.9) / 0.5)
+    x = 256 + (rights * 2 - 8) * 24
+    return x + (pocketX - x) * t,
+        356 + 30 * t - 10 * math.abs(math.sin(2 * math.pi * t)) * (1 - t)
+end
+
+local RED_NUMBERS = {[1]=true,[3]=true,[5]=true,[7]=true,[9]=true,[12]=true,[14]=true,[16]=true,
+    [18]=true,[19]=true,[21]=true,[23]=true,[25]=true,[27]=true,[30]=true,[32]=true,[34]=true,[36]=true}
+local function handTotal(cards)
+    local total, aces = 0, 0
+    for _, card in ipairs(cards) do
+        total = total + (card == 1 and 11 or math.min(card, 10))
+        if card == 1 then aces = aces + 1 end
+    end
+    while total > 21 and aces > 0 do total, aces = total - 10, aces - 1 end
+    return total
+end
+
+local function collisionBox(x1, y1, z1, x2, y2, z2)
+    local corners = {}
+    for _, x in ipairs({x1, x2}) do
+        for _, y in ipairs({y1, y2}) do
+            for _, z in ipairs({z1, z2}) do
+                corners[#corners+1] = cabinetPoint(x,y,z)
+            end
+        end
+    end
+    return corners
+end
+
+if SERVER then
+    local processor = chip()
+    local collisionCore, machineScreen, coreUnavailable
+    local collisionHulls = {
+        collisionBox(-24,-19,0,24,20,92),
+        collisionBox(-20,-22.5,6,20,-18,43)
+    }
+    local useCustomHull = prop.createCustom ~= nil
+    local nextSetup = 0
+    hook.add("think", "neon_machine_setup", function()
+        if timer.curtime() < nextSetup then return end
+        nextSetup = timer.curtime() + 0.5
+        local ok, err = pcall(function()
+            if not collisionCore and not coreUnavailable then
+                local coreOK, coreError = pcall(function()
+                    local core
+                    if useCustomHull then
+                        core = prop.createCustom(processor:getPos(), processor:getAngles(), collisionHulls, true)
+                        core:setNoDraw(true)
+                    else
+                        core = prop.create(processor:localToWorld(cabinetPoint(0,4,46)),
+                            processor:getAngles(), "models/hunter/blocks/cube05x05x05.mdl", true)
+                        core:setColor(Color(12,16,22))
+                    end
+                    if useCustomHull then
+                        -- The solid hull is what the physgun hits. Make it
+                        -- the root so grabbing it carries the chip and screen.
+                        local attached, parentError = pcall(function() processor:setParent(core) end)
+                        if not attached then
+                            core:remove()
+                            error(parentError)
+                        end
+                    else
+                        core:setParent(processor)
+                    end
+                    collisionCore = core
+                end)
+                if not coreOK then
+                    local message = type(coreError) == "table" and tostring(coreError.message or coreError.msg)
+                        or tostring(coreError)
+                    if message:lower():find("burst", 1, true) then return end
+                    if useCustomHull and not collisionCore then
+                        useCustomHull = false
+                        print("Full arcade collision unavailable; using a smaller collision prop: " .. message)
+                        return
+                    end
+                    coreUnavailable = true
+                    print("Arcade collision core unavailable: " .. message)
+                end
+                return
+            end
+            if not machineScreen then
+                machineScreen = prop.createComponent(processor:localToWorld(cabinetPoint(0,-20,64)),
+                    processor:localToWorldAngles(Angle(90,-90,0)), "starfall_screen",
+                    SCREEN_MODEL, true)
+            end
+            machineScreen:linkComponent(processor)
+            machineScreen:setParent(processor)
+            hook.remove("think", "neon_machine_setup")
+        end)
+        if not ok then
+            local message = type(err) == "table" and tostring(err.message or err.msg) or tostring(err)
+            if not message:lower():find("burst", 1, true) then
+                hook.remove("think", "neon_machine_setup")
+                print("Arcade machine setup: " .. message .. ". You can link a screen manually.")
+            end
+        end
+    end)
+
+    local payments = economy and economy.requestMoney and economy or
+        (darkrp and darkrp.requestMoney and darkrp)
+    local payouts = economy and economy.giveMoney and economy or darkrp
+    local states, recentUse = {}, {}
+    local reserved = 0
+    local function stateFor(user)
+        local id = user:getSteamID64()
+        local state = states[id]
+        if not state then state = {reserve = 0, selected = MACHINE_GAME}; states[id] = state end
+        state.player = user
+        return state
+    end
+    local function release(state)
+        reserved = reserved - state.reserve
+        state.reserve = 0
+    end
+    local outOfOrder, reopenAt = false, 0
+    local JACKPOT_COOLDOWN = 5 * 60
+    local CABINET_NAME = "Arcade - Double or Nothing [Economy]"
+    local function send(state) state.dirty = true end
+    local function setOutOfOrder(closed, deadline)
+        deadline = deadline or 0
+        if outOfOrder == closed and reopenAt == deadline then return end
+        outOfOrder, reopenAt = closed, deadline
+        for _, viewer in pairs(states) do send(viewer) end
+    end
+    local function paymentError(state, message)
+        state.status = "Payment error: " .. message
+        state.paymentErrorId = ((state.paymentErrorId or 0) + 1) % 65536
+    end
+
+    local function walletLabel(user)
+        local ok, amount = pcall(function()
+            local balance
+            if economy and economy.getMoney then balance = economy.getMoney(user) end
+            if type(balance) ~= "number" and darkrp and darkrp.getMoney then
+                balance = darkrp.getMoney(user)
+            end
+            return balance
+        end)
+        if not ok or type(amount) ~= "number" or amount ~= amount or math.abs(amount) == math.huge then
+            return "Wallet unavailable"
+        end
+        local digits = string.format("%.0f", math.abs(amount))
+        digits = digits:reverse():gsub("(%d%d%d)", "%1,"):reverse():gsub("^,", "")
+        return "Wallet " .. (amount < 0 and "-$" or "$") .. digits
+    end
+    -- Compact snapshots, queued and bandwidth checked. No drawing tables on net.
+    timer.create("neon_flush", 0.1, 0, function()
+        local now = timer.curtime()
+        for _, state in pairs(states) do
+            if state.dirty and state.player:isValid() and now < (state.screenUntil or 0)
+                and now >= (state.nextSend or 0) then
+                if net.getBytesLeft() < 512 then return end
+                net.start(CHANNEL)
+                net.writeString(state.status or "Select a stake. Press E to play.")
+                net.writeUInt(state.selected, 3)
+                net.writeBool(state.pending ~= nil)
+                net.writeBool(outOfOrder)
+                net.writeFloat(reopenAt)
+                local round = state.round
+                net.writeBool(round ~= nil)
+                if round then
+                    net.writeUInt(round.game, 3)
+                    net.writeBool(round.finished == true)
+                    net.writeFloat(round.start)
+                    net.writeUInt(round.price, 16)
+                    net.writeUInt(round.prize, 20)
+                    if round.game == 1 then
+                        for i = 1, 9 do
+                            net.writeUInt(round.values[i], 16)
+                            for cell = 1, COLS * ROWS do net.writeBool(round.coating[i][cell] == true) end
+                        end
+                    elseif round.game == 2 then
+                        net.writeUInt(#round.balls, 7)
+                        for _, ball in ipairs(round.balls) do
+                            for i = 1, 8 do net.writeBool(ball.steps[i]) end
+                        end
+                    elseif round.game == 3 then
+                        for i = 1, 3 do net.writeUInt(round.symbols[i], 3) end
+                    elseif round.game == 4 then
+                        net.writeUInt(round.level, 4)
+                        net.writeUInt(round.target, 7)
+                        net.writeFloat(round.readyAt)
+                    elseif round.game == 5 then
+                        net.writeUInt(round.number, 6)
+                    else
+                        net.writeUInt(#round.hand, 5)
+                        for _, card in ipairs(round.hand) do net.writeUInt(card, 4) end
+                        local visible = round.finished and #round.dealer or 1
+                        net.writeUInt(visible, 5)
+                        for i = 1, visible do net.writeUInt(round.dealer[i], 4) end
+                    end
+                end
+                net.writeString(walletLabel(state.player))
+                net.writeUInt(state.paymentErrorId or 0, 16)
+                net.writeBool(state.betRed ~= false)
+                net.send(state.player)
+                state.dirty, state.nextSend = false, now + 0.15
+            end
+        end
+    end)
+    local function ownerChat(user, message)
+        local chipOwner = owner()
+        if not chipOwner or not chipOwner:isValid() or user == chipOwner then return end
+        pcall(function()
+            local name = user:isValid() and user:getName():gsub("%c", " "):sub(1, 64) or "A disconnected player"
+            print("[Arcade] " .. name .. " " .. message)
+        end)
+    end
+
+    -- Deliver settled rounds to the owner's local ledger, in order.
+    local historyQueue, historyFirst, historyLast = {}, 1, 0
+    local historySession = tostring(os.time()) .. ":" .. tostring(timer.systime()) .. ":" .. chip():entIndex()
+    local function recordResult(state, payout)
+        local round = state.round
+        if not round or round.simulated then return end
+        local user = state.player
+        local ok, name = pcall(function()
+            return user:isValid() and user:getName():gsub("%c", " "):sub(1, 48)
+        end)
+        historyLast = historyLast + 1
+        historyQueue[historyLast] = {name = ok and name or "Player", game = GAMES[round.game],
+            stake = round.price, payout = payout}
+    end
+    timer.create("arcade_history_delivery", 2, 0, function()
+        local result = historyQueue[historyFirst]
+        local recipient = owner()
+        if not result or not recipient or not recipient:isValid() or net.getBytesLeft() < 256 then return end
+        net.start(CHANNEL .. "_history")
+        net.writeString(historySession)
+        net.writeUInt(historyFirst, 32)
+        net.writeString(result.name)
+        net.writeString(result.game)
+        net.writeUInt(result.stake, 32)
+        net.writeUInt(result.payout, 32)
+        net.send(recipient)
+    end)
+    net.receive(CHANNEL .. "_history_ack", function(_, user)
+        if user ~= owner() or not historyQueue[historyFirst] then return end
+        if net.readString() ~= historySession or net.readUInt(32) ~= historyFirst then return end
+        historyQueue[historyFirst] = nil
+        historyFirst = historyFirst + 1
+    end)
+
+    local function settle(state)
+        if not state.owed or not state.player:isValid() then return end
+        local ok, paid = pcall(function()
+            if not payments.canAfford(owner(), state.owed) then return false end
+            if payouts.canGiveMoney and not payouts.canGiveMoney() then return false end
+            return payouts.giveMoney(state.player, state.owed) ~= false
+        end)
+        if ok and paid then
+            recordResult(state, state.owed)
+            state.status = "WINNER! $" .. state.owed .. " transferred to your wallet."
+            state.owed = nil
+            release(state); send(state)
+        end
+    end
+    local function finish(state)
+        local round = state.round
+        if not round or round.finished then return end
+        round.finished = true
+        if round.simulated then
+            state.status = round.prize > 0 and ("SIMULATION // Won $" .. round.prize .. " - no money paid.")
+                or "SIMULATION // No win. Select a stake to try again."
+            send(state)
+            return
+        end
+        local jackpotNotice = ""
+        if round.prize > round.price * 3 and (not outOfOrder or reopenAt > 0) then
+            setOutOfOrder(true, timer.curtime() + JACKPOT_COOLDOWN)
+            jackpotNotice = " | JACKPOT: " .. CABINET_NAME .. " (#" .. chip():entIndex()
+                .. ") is out of order for 5 minutes."
+        end
+        local netResult = round.prize - round.price
+        local outcome = netResult > 0 and ("profit $" .. netResult)
+            or (netResult < 0 and ("loss $" .. -netResult) or "broke even")
+        ownerChat(state.player, "finished " .. GAMES[round.game] .. " | Bet $" .. round.price
+            .. " | Payout $" .. round.prize .. " | " .. outcome .. jackpotNotice)
+        if round.prize > 0 then
+            state.owed = round.prize
+            state.status = "WINNER! $" .. round.prize .. " transfer pending."
+            settle(state)
+        else
+            recordResult(state, 0)
+            release(state)
+            state.status = "No win. Select a stake to play again."
+        end
+        send(state)
+    end
+    local function createRound(game, price, betRed)
+        local round = {game = game, price = price, start = timer.curtime(), prize = 0}
+        if game == 1 then
+            local roll = math.random(100)
+            local mult = roll <= 50 and 0 or roll <= 85 and 1 or roll <= 97 and 2 or roll <= 99 and 5 or 10
+            local amounts = {price, price * 2, price * 5, price * 10}
+            round.values, round.coating, round.coverage, round.revealed = {}, {}, {}, {}
+            for row = 0, 2 do
+                local offset = math.random(4)
+                for col = 1, 3 do round.values[row * 3 + col] = amounts[(offset + col) % 4 + 1] end
+            end
+            if mult > 0 then
+                local row = math.random(0, 2)
+                for col = 1, 3 do round.values[row * 3 + col] = price * mult end
+            end
+            for i = 1, 9 do round.coating[i], round.coverage[i] = {}, 0 end
+            round.prize = price * mult
+        elseif game == 2 then
+            round.balls = {}
+            for ball = 1, price / BALL_COST do
+                local steps, bin = {}, 1
+                for i = 1, 8 do
+                    steps[i] = math.random(2) == 2
+                    if steps[i] then bin = bin + 1 end
+                end
+                round.balls[ball] = {steps = steps}
+                round.prize = round.prize + BALL_COST * PLINKO_PAY[bin]
+            end
+        elseif game == 3 then
+            round.symbols = {math.random(4), math.random(4), math.random(4)}
+            local a, b, c = round.symbols[1], round.symbols[2], round.symbols[3]
+            if a == b and b == c then round.prize = price * SLOT_PAY[a]
+            elseif a == b or b == c or a == c then round.prize = price / 2 end
+        elseif game == 4 then
+            round.level, round.prize = 0, price
+            prepareDouble(round, round.start)
+        elseif game == 5 then
+            round.number = math.random(0, 36)
+            if round.number ~= 0 and (RED_NUMBERS[round.number] == true) == betRed then
+                round.prize = price * 2
+            end
+        else
+            round.deck, round.hand, round.dealer = {}, {}, {}
+            for i = 1, 52 do round.deck[i] = (i - 1) % 13 + 1 end
+            for i = 52, 2, -1 do
+                local j = math.random(i)
+                round.deck[i], round.deck[j] = round.deck[j], round.deck[i]
+            end
+            for i = 1, 2 do
+                round.hand[i], round.dealer[i] = table.remove(round.deck), table.remove(round.deck)
+            end
+        end
+        return round
+    end
+    local function act(user, action)
+        if not user or not user:isValid() or type(action) ~= "string" or #action > 24 then return end
+        local state = stateFor(user)
+        local now = timer.curtime()
+        if now < (state.nextAction or 0) then return end
+        state.nextAction = now + 0.08
+        if action == "toggle_service" then
+            if user ~= owner() then return end
+            setOutOfOrder(not outOfOrder)
+            return
+        end
+        if outOfOrder and action:match("^buy_") then
+            send(state)
+            return
+        end
+        local level = tonumber(action:match("^double_(%d+)$"))
+        if level or action == "cashout" then
+            local round = state.round
+            if not round or round.game ~= 4 or round.finished then return end
+            if action == "cashout" then
+                finish(state)
+            elseif level == round.level and now >= round.readyAt then
+                if math.abs(markerPosition(round, now) - round.target / 100) > targetRadius(round) then
+                    round.prize = 0
+                    finish(state)
+                    return
+                end
+                round.level = round.level + 1
+                round.prize = round.prize * 2
+                if round.level == JACKPOT_LEVEL then
+                    finish(state)
+                else
+                    prepareDouble(round, now)
+                    state.status = "Doubled! Try again or cash out."
+                    send(state)
+                end
+            end
+            return
+        end
+        if state.selected == 5 and (action == "red" or action == "black") then
+            if not state.pending and not state.owed and (not state.round or state.round.finished) then
+                state.betRed = action == "red"
+                send(state)
+            end
+            return
+        end
+        if action == "hit" or action == "stand" then
+            local round = state.round
+            if not round or round.game ~= 6 or round.finished then return end
+            if action == "hit" and handTotal(round.hand) < 21 then
+                round.hand[#round.hand + 1] = table.remove(round.deck)
+            end
+            local total = handTotal(round.hand)
+            if action == "stand" or total >= 21 then
+                if total <= 21 then
+                    while handTotal(round.dealer) < 17 do
+                        round.dealer[#round.dealer + 1] = table.remove(round.deck)
+                    end
+                    local dealer = handTotal(round.dealer)
+                    if dealer > 21 or total > dealer then round.prize = round.price * 2
+                    elseif total == dealer then round.prize = round.price end
+                end
+                finish(state)
+            end
+            send(state)
+            return
+        end
+        local sx, sy = action:match("^rub_(%d+)_(%d+)$")
+        if sx then
+            local x, y = tonumber(sx), tonumber(sy)
+            local round = state.round
+            if x > 511 or y > 511 or not round or round.game ~= 1 or round.finished then return end
+            local changed = false
+            local function brush(bx, by)
+                for i = 1, 9 do
+                    local px, py = panelOrigin(i)
+                    if bx >= px - 16 and bx <= px + 160 and by >= py - 16 and by <= py + 78 then
+                        for row = 0, ROWS - 1 do
+                            for col = 0, COLS - 1 do
+                                local dx, dy = px + (col + 0.5) * CW - bx, py + (row + 0.5) * CH - by
+                                local cell = row * COLS + col + 1
+                                if dx * dx + dy * dy <= 16 * 16 and not round.coating[i][cell] then
+                                    round.coating[i][cell] = true
+                                    round.coverage[i] = round.coverage[i] + 1
+                                    changed = true
+                                end
+                            end
+                        end
+                        round.revealed[i] = round.coverage[i] >= math.ceil(COLS * ROWS * 0.9)
+                    end
+                end
+            end
+            local prev = round.previous
+            if prev and now - prev.time < 0.3 then
+                local dx, dy = x - prev.x, y - prev.y
+                local distance = math.sqrt(dx * dx + dy * dy)
+                if distance <= 96 then
+                    local steps = math.max(1, math.ceil(distance / 6))
+                    for step = 1, steps do brush(prev.x + dx * step / steps, prev.y + dy * step / steps) end
+                end
+            end
+            brush(x, y)
+            round.previous = {x = x, y = y, time = now}
+            if not changed then return end
+            local count = 0
+            for i = 1, 9 do if round.revealed[i] then count = count + 1 end end
+            state.status = "Scratched " .. count .. "/9. Match 3 across."
+            if count == 9 then finish(state) end
+            send(state)
+            return
+        end
+        local index = tonumber(action:match("^buy_(%d+)$"))
+        local price = index and PRICES[index]
+        if state.selected == 2 then
+            price = index and index >= 1 and index <= MAX_BALLS and index * BALL_COST
+        end
+        if not price then return end
+        if state.pending or state.owed or (state.round and not state.round.finished) then send(state); return end
+        if user == owner() then
+            state.round = createRound(state.selected, price, state.betRed ~= false)
+            state.round.simulated = true
+            state.status = state.selected == 1 and "SIMULATION // Hold E and scratch all 9 panels."
+                or ("SIMULATION // " .. GAMES[state.selected] .. " running...")
+            send(state)
+            return
+        end
+        if not payments or not payments.canAfford or not payouts or not payouts.giveMoney then
+            state.status = "Server payment / payout API unavailable."; send(state); return
+        end
+        local game, token = state.selected, {}
+        local useRange = ENABLE_RANGE_BETS and economy and payments == economy and economy.requestMoneyRange
+        local minimum = game == 2 and BALL_COST or PRICES[1]
+        local maximum = price
+        local ok, err = pcall(function()
+            if payments.canMakeMoneyRequest and not payments.canMakeMoneyRequest(user) then
+                state.status = "Close your other payment prompt first."; return
+            end
+            local required = useRange and minimum or price
+            if not payments.canAfford(user, required) then
+                paymentError(state, "You need $" .. required .. " to play."); return
+            end
+            if useRange then
+                while maximum > minimum and (not payments.canAfford(user, maximum)
+                    or not payments.canAfford(owner(), reserved + maximum * MAXIMUM[game])) do
+                    maximum = maximum - minimum
+                end
+                price = maximum
+            end
+            if not payments.canAfford(owner(), reserved + price * MAXIMUM[game]) then
+                paymentError(state, "The machine cannot cover this prize."); return
+            end
+            state.reserve = price * MAXIMUM[game]
+            reserved = reserved + state.reserve
+            state.pending = token
+            state.status = "Confirm $" .. price .. " for " .. GAMES[game] .. "."
+            local function onPaid(amount, payer, paidAmount)
+                if state.pending ~= token then return end
+                if useRange then
+                    -- The installed fixed-payment API uses (message, payer, amount).
+                    if (type(amount) == "string" or amount == nil) and payer == user then
+                        amount = paidAmount
+                    end
+                    if type(amount) ~= "number" or amount < minimum or amount > maximum
+                        or amount % minimum ~= 0 then
+                        state.pending = nil
+                        release(state)
+                        paymentError(state, "Range payment amount could not be verified. Contact the machine owner.")
+                        ownerChat(user, "received an unverified range payment callback. Check the transaction.")
+                        send(state)
+                        return
+                    end
+                    price = amount
+                end
+                if state.pending ~= token then return end
+                state.pending = nil
+                state.round = createRound(game, price, state.betRed ~= false)
+                if game ~= 4 then
+                    release(state)
+                    state.reserve = state.round.prize
+                    reserved = reserved + state.reserve
+                end
+                state.status = game == 1 and "Hold E and rub all 9 panels." or (GAMES[game] .. " - playing...")
+                local detail = ""
+                if game == 2 then detail = " (" .. #state.round.balls .. " balls)"
+                elseif game == 5 then detail = state.betRed == false and " on black" or " on red" end
+                ownerChat(user, "bet $" .. price .. " on " .. GAMES[game] .. detail .. ".")
+                send(state)
+            end
+            local function onCancel()
+                if state.pending ~= token then return end
+                state.pending = nil; release(state)
+                paymentError(state, "Cancelled or expired. Select a stake to retry."); send(state)
+            end
+            local title = "Maxwell Enterprises " .. GAMES[game]
+            if useRange and maximum > minimum then
+                state.status = "Choose and confirm a bet up to $" .. maximum .. "."
+                economy.requestMoneyRange(user, minimum, maximum, minimum, title, onPaid, onCancel)
+            else
+                useRange = false
+                payments.requestMoney(user, price, title .. ": $" .. price, onPaid, onCancel)
+            end
+        end)
+        if not ok then
+            if state.pending == token then state.pending = nil; release(state) end
+            state.status = "Payment API error / permission denied."
+            print("Maxwell Enterprises payment: " .. tostring(err))
+        end
+        send(state)
+    end
+    timer.create("neon_settle", 0.1, 0, function()
+        local now = timer.curtime()
+        if reopenAt > 0 and now >= reopenAt then setOutOfOrder(false) end
+        for _, state in pairs(states) do
+            local round = state.round
+            if round and round.game == 4 and not round.finished and now >= round.readyAt + IDLE_CASHOUT then
+                finish(state)
+            end
+            if round and not round.finished and round.game ~= 4 and round.game ~= 1 and round.game ~= 6 and now >= round.start + roundDuration(round) then
+                finish(state)
+            end
+            if now >= (state.nextPayout or 0) then
+                state.nextPayout = now + 1
+                settle(state)
+            end
+        end
+    end)
+    local nextOwnerNotice = 0
+    local function notifyOwner(user)
+        if outOfOrder then return end
+        local chipOwner = owner()
+        if not chipOwner or not chipOwner:isValid() or user == chipOwner then return end
+        local now = timer.curtime()
+        if now < nextOwnerNotice then return end
+        local state = stateFor(user)
+        if now < (state.nextOwnerNotice or 0) then return end
+        nextOwnerNotice = now + 2
+        state.nextOwnerNotice = now + 30
+        -- Server-side Starfall print goes to the chip owner's chat.
+        ownerChat(user, "used your machine.")
+    end
+
+    hook.add("starfallused", "neon_use", function(user, usedScreen)
+        if usedScreen and usedScreen:isValid() and usedScreen:getClass() == "starfall_screen" then
+            if (user:getPos() - usedScreen:getPos()):getLength() <= 150 then
+                notifyOwner(user)
+            end
+            recentUse[user] = {screen = usedScreen, time = timer.curtime()}
+        end
+    end)
+    net.receive(CHANNEL, function(_, user)
+        local action = net.readString()
+        local state = stateFor(user)
+        if action == "sync" then
+            if timer.curtime() < (state.nextSync or 0) then return end
+            state.nextSync = timer.curtime() + 1
+            state.screenUntil = timer.curtime() + 6
+            send(state); return
+        end
+        local use = recentUse[user]
+        if not use then return end
+        if timer.curtime() - use.time > 1 and not user:keyDown(IN_KEY.USE) then return end
+        local usedScreen = use.screen
+        if not usedScreen:isValid() or user:getEyeTrace().Entity ~= usedScreen then return end
+        if (user:getPos() - usedScreen:getPos()):getLength() > 150 then return end
+        if action:match("^rub_") and not user:keyDown(IN_KEY.USE) then return end
+        state.screenUntil = timer.curtime() + 6
+        act(user, action)
+    end)
+    return
+end
+
+-- The visible cabinet is one client-side mesh; the screen is a real server
+-- component. The centered PCB4 display occupies x -16..16 and z 48..80.
+-- The side panel is decorative. Play this machine using its screen.
+local palette = {
+    Color(13,28,20),
+    Color(41,56,48),
+    Color(64,146,96),
+    Color(158,230,174),
+    Color(5,11,20),
+    Color(83,149,231),
+    Color(9,12,17),
+    Color(224,232,241),
+    Color(143,157,176),
+    Color(25,33,44),
+    Color(218,232,250),
+    Color(108,119,134),
+    Color(97,108,123),
+    Color(26,35,48),
+    Color(23,34,48),
+    Color(41,77,120),
+    Color(39,88,149),
+    Color(191,220,255),
+    Color(75,151,102),
+    Color(92,178,116),
+    Color(104,190,115),
+    Color(110,29,48),
+    Color(218,63,88),
+    Color(237,75,96),
+    Color(255,164,177),
+    Color(255,181,189),
+    Color(225,176,69),
+    Color(23,31,42),
+    Color(188,132,37),
+    Color(237,187,73),
+    Color(171,119,30),
+    Color(255,218,122),
+    Color(255,223,137),
+    Color(116,170,237),
+    Color(11,21,36),
+    Color(202,225,255),
+    Color(81,132,197),
+    Color(223,238,255),
+    Color(30,70,124),
+    Color(104,175,255),
+    Color(166,207,255),
+    Color(212,235,255),
+    Color(177,214,255),
+    Color(32,44,60),
+    Color(26,35,47),
+    Color(149,193,250),
+    Color(38,87,58),
+    Color(27,37,51),
+    Color(40,120,88),
+    Color(151,52,65),
+    Color(27,39,57),
+    Color(57,82,116),
+    Color(14,23,35),
+    Color(37,55,79),
+    Color(55,73,98),
+    Color(53,72,96),
+    Color(235,244,255),
+    Color(37,57,81),
+    Color(0,0,0),
+    Color(5,9,14),
+    Color(43,101,174),
+    Color(22,33,48),
+    Color(36,48,65),
+    Color(49,66,88),
+    Color(59,22,31),
+    Color(237,89,99),
+    Color(255,199,202),
+    Color(65,138,231),
+    Color(40,66,102)
+}
+local shellMesh, shellMaterial, shellEntity, shellBuild
+local meshReady, nextBuild = false, 0
+local function hasVisualBudget()
+    return not cpuAverage or not cpuMax or cpuAverage() < cpuMax()*0.65
+end
+hook.add("think", "neon_cabinet", function()
+    local now = timer.curtime()
+    if meshReady or now < nextBuild or not hasVisualBudget() then return end
+    nextBuild = now + 1
+    local ok, err = pcall(function()
+        if not shellMesh and not shellBuild then
+            shellBuild = coroutine.wrap(function()
+                local black, grey = palette[1], palette[2]
+                local blue, pale = palette[3], palette[4]
+                local boxes = {
+                    {Vector(0,0,3),Vector(48,40,6),black},
+                    {Vector(0,16,47),Vector(46,6,88),black},
+                    {Vector(-20,0,46),Vector(7,38,86),grey},
+                    {Vector(20,0,46),Vector(7,38,86),grey},
+                    {Vector(0,0,88),Vector(47,38,8),black},
+                    -- Upper screen cassette and lower game detail panel.
+                    {Vector(-17.5,-20,64),Vector(2,3,35),blue},
+                    {Vector(17.5,-20,64),Vector(2,3,35),blue},
+                    {Vector(0,-20,46.5),Vector(37,3,2),blue},
+                    {Vector(0,-20,81.5),Vector(37,3,2),blue},
+                    {Vector(0,-19,25),Vector(39,2,38),grey},
+                    {Vector(0,-20.25,25),Vector(35,0.5,34),black},
+                    {Vector(0,-20.6,7),Vector(37,0.6,0.8),blue},
+                    {Vector(-22.8,-15,45),Vector(0.7,0.8,73),blue},
+                    {Vector(22.8,-15,45),Vector(0.7,0.8,73),blue}
+                }
+                local function detail(x,y,z,w,d,h,tint)
+                    boxes[#boxes+1]={Vector((x-22)*0.85,y,7+(z-26)*0.62),Vector(w*0.85,d,h*0.62),tint}
+                end
+
+                -- Nine blue rungs on the lower jackpot panel.
+                detail(22,-21,58,29,3,46,black)
+                for rung=1,JACKPOT_LEVEL do
+                    detail(22,-23,37+rung*3.6,10+rung*1.3,1,1.5,rung==JACKPOT_LEVEL and pale or blue)
+                end
+                local vertices = {}
+                local faces = {{1,2,3,4},{8,7,6,5},{5,6,2,1},{6,7,3,2},{7,8,4,3},{8,5,1,4}}
+                for boxIndex, box in ipairs(boxes) do
+                    local center, half, tint = box[1], box[2]/2, box[3]
+                    local x,y,z=half.x,half.y,half.z
+                    local corners={Vector(-x,-y,-z),Vector(x,-y,-z),Vector(x,y,-z),Vector(-x,y,-z),
+                        Vector(-x,-y,z),Vector(x,-y,z),Vector(x,y,z),Vector(-x,y,z)}
+                    for i, corner in ipairs(corners) do
+                        local p = center+corner
+                        corners[i] = cabinetPoint(p.x,p.y,p.z)*MACHINE_SCALE
+                    end
+                    for side, face in ipairs(faces) do
+                        local shade=side==2 and 1 or (side==3 and 0.95 or 0.78)
+                        local color=Color(tint.r*shade,tint.g*shade,tint.b*shade)
+                        for _, index in ipairs({face[1],face[2],face[3],face[1],face[3],face[4]}) do
+                            vertices[#vertices+1]={pos=corners[index],u=0,v=0,color=color}
+                        end
+                    end
+                    if boxIndex%5 == 0 then coroutine.yield() end
+                end
+                shellMesh=mesh.createFromTable(vertices,true)
+            end)
+        end
+        if shellBuild then
+            shellBuild()
+            if not shellMesh then nextBuild = now; return end
+            shellBuild = nil
+        end
+        if not shellEntity and hologram.canSpawn and not hologram.canSpawn() then return end
+        if not shellMaterial then
+            shellMaterial=material.create("UnlitGeneric")
+            shellMaterial:setTexture("$basetexture","models/debug/debugwhite")
+            shellMaterial:setInt("$flags",16)
+            shellMaterial:recompute()
+        end
+        if not shellEntity then
+            shellEntity=hologram.create(chip():getPos(),chip():getAngles(),
+                "models/hunter/blocks/cube025x025x025.mdl",Vector(1,1,1))
+        end
+        shellEntity:setRenderBounds(cabinetPoint(-25,-27,0),cabinetPoint(25,20,94))
+        shellEntity:setMeshMaterial(shellMaterial)
+        shellEntity:setMesh(shellMesh)
+        shellEntity:setParent(chip())
+        meshReady=true
+        hook.remove("think","neon_cabinet")
+    end)
+    if not ok then
+        shellBuild = nil
+        local message=type(err)=="table" and tostring(err.message or err.msg) or tostring(err)
+        if not message:lower():find("burst",1,true) then
+            hook.remove("think","neon_cabinet")
+            print("Arcade cabinet visuals: "..message)
+        end
+    end
+end)
+
+-- Continuous LED strip around the four faces of the cabinet cap.
+if BANNER_TEXT ~= "" and render.createRenderTarget and render.selectRenderTarget then
+    local target = "arcade_marquee"
+    local glyphs = {
+        G={14,17,16,23,17,17,14}, A={14,17,17,31,17,17,17},
+        M={17,27,21,21,17,17,17}, B={30,17,17,30,17,17,30},
+        L={16,16,16,16,16,16,31}, E={31,16,16,30,16,16,31},
+        H={17,17,17,31,17,17,17}, R={30,17,17,30,20,18,17}
+    }
+    local extra = {
+        C={14,17,16,16,16,17,14}, D={30,17,17,17,17,17,30},
+        F={31,16,16,30,16,16,16}, I={31,4,4,4,4,4,31},
+        J={7,2,2,2,18,18,12}, K={17,18,20,24,20,18,17},
+        N={17,25,21,19,17,17,17}, O={14,17,17,17,17,17,14},
+        P={30,17,17,30,16,16,16}, Q={14,17,17,17,21,18,13},
+        S={15,16,16,14,1,1,30}, T={31,4,4,4,4,4,4},
+        U={17,17,17,17,17,17,14}, V={17,17,17,17,17,10,4},
+        W={17,17,17,21,21,27,17}, X={17,17,10,4,10,17,17},
+        Y={17,17,10,4,4,4,4}, Z={31,1,2,4,8,16,31},
+        ["0"]={14,17,19,21,25,17,14}, ["1"]={4,12,4,4,4,4,14},
+        ["2"]={14,17,1,2,4,8,31}, ["3"]={30,1,1,14,1,1,30},
+        ["4"]={2,6,10,18,31,2,2}, ["5"]={31,16,16,30,1,1,30},
+        ["6"]={14,16,16,30,17,17,14}, ["7"]={31,1,2,4,8,8,8},
+        ["8"]={14,17,17,14,17,17,14}, ["9"]={14,17,17,15,1,1,14},
+        ["!"]={4,4,4,4,4,0,4}, ["?"]={14,17,1,2,4,0,4},
+        ["-"]={0,0,0,31,0,0,0}, ["."]={0,0,0,0,0,0,4},
+        ["$"]={4,15,20,14,5,30,4}
+    }
+    for letter, rows in pairs(extra) do glyphs[letter] = rows end
+    local phrase = BANNER_TEXT:upper():gsub("[^%w !?$%.%-]", "?")
+    local cycle = math.max(128, (#phrase + 3) * 6)
+    local pixels = {}
+    for letter=1,#phrase do
+        local rows=glyphs[phrase:sub(letter,letter)]
+        if rows then
+            for pixel=0,4 do
+                local lit={}
+                local mask=2^(4-pixel)
+                for row,bits in ipairs(rows) do
+                    if math.floor(bits/mask)%2==1 then lit[#lit+1]=row*8 end
+                end
+                pixels[(letter-1)*6+pixel]=lit
+            end
+        end
+    end
+    local lastScroll
+    local panel, panelMaterial, panelMesh
+    local nextSetup, nextPaint = 0, 0
+    local targetCreated = false
+    hook.add("think", "neon_marquee_setup", function()
+        if not meshReady or timer.curtime() < nextSetup or not hasVisualBudget() then return end
+        nextSetup = timer.curtime() + 1
+        if not panel and hologram.canSpawn and not hologram.canSpawn() then return end
+        local ok, err = pcall(function()
+            if not panelMaterial then
+                if not targetCreated then
+                    render.createRenderTarget(target)
+                    targetCreated = true
+                end
+                panelMaterial = material.create("UnlitGeneric")
+                panelMaterial:setTextureRenderTarget("$basetexture",target)
+                panelMaterial:setInt("$flags",16)
+                panelMaterial:recompute()
+            end
+            if not panelMesh then
+                local corners = {{-23.6,-21},{23.6,-21},{23.6,19.2},{-23.6,19.2}}
+                local vertices, distance = {}, 0
+                local perimeter = 2*(47.2+40.2*CABINET_DEPTH)
+                for face = 1, 4 do
+                    local a,b = corners[face],corners[face%4+1]
+                    local length = math.abs(b[1]-a[1])+math.abs(b[2]-a[2])*CABINET_DEPTH
+                    local left,right = distance/perimeter,(distance+length)/perimeter
+                    local quad = {
+                        {pos=cabinetPoint(a[1],a[2],91.6),u=left,v=0},
+                        {pos=cabinetPoint(b[1],b[2],91.6),u=right,v=0},
+                        {pos=cabinetPoint(b[1],b[2],84.4),u=right,v=64/1024},
+                        {pos=cabinetPoint(a[1],a[2],84.4),u=left,v=64/1024}
+                    }
+                    for _, j in ipairs({1,2,3,1,3,4}) do vertices[#vertices+1]=quad[j] end
+                    distance=distance+length
+                end
+                panelMesh=mesh.createFromTable(vertices)
+            end
+            if not panel then
+                panel=hologram.create(chip():getPos(),chip():getAngles(),
+                    "models/hunter/blocks/cube025x025x025.mdl",Vector(1,1,1))
+            end
+            panel:setRenderBounds(cabinetPoint(-24,-22,84),cabinetPoint(24,20,93))
+            panel:setMeshMaterial(panelMaterial)
+            panel:setMesh(panelMesh)
+            panel:setParent(chip())
+        end)
+        if ok then hook.remove("think","neon_marquee_setup")
+        else
+            local message = type(err)=="table" and tostring(err.message or err.msg) or tostring(err)
+            if not message:lower():find("burst",1,true) then
+                hook.remove("think","neon_marquee_setup")
+                print("Arcade marquee unavailable: "..message)
+            end
+        end
+    end)
+    hook.add("renderoffscreen", "neon_marquee_paint", function()
+        local now = timer.curtime()
+        if not panel or now < nextPaint then return end
+        nextPaint = now+0.085
+        if (player():getPos()-chip():getPos()):getLength() > 720 or not hasVisualBudget() then return end
+        local scroll=math.floor(now*16)%cycle
+        if scroll==lastScroll then return end
+        lastScroll=scroll
+        render.selectRenderTarget(target)
+        render.clear(palette[5])
+        render.setColor(palette[7])
+        for col=0,127 do
+            local lit=pixels[(col+scroll)%cycle]
+            if lit then
+                for _, y in ipairs(lit) do render.drawRect(col*8+1,y-2,5,5) end
+            end
+        end
+        render.selectRenderTarget()
+    end)
+end
+
+local gold, ruby, brass = palette[4], palette[6], palette[4]
+local state = {selected = MACHINE_GAME}
+local normal = render.createFont("Arial", 19, 700)
+local heading = render.createFont("Arial", 32, 800)
+local tiny = render.createFont("Arial", 15, 500)
+local large = render.createFont("Arial", 28, 800)
+local WAKE_DISTANCE, SLEEP_DISTANCE, BOOT_TIME = 220, 300, 1.1
+local awakeScreens, activeScreen = {}, nil
+local displayReady, lastNearbyRender = false, -10
+local nextSounds = {}
+local requestWakeSync = false
+local function playLocal(path, pitch, volume, gap)
+    if not activeScreen or not activeScreen:isValid() then return end
+    if (player():getPos()-activeScreen:getPos()):getLength() > SLEEP_DISTANCE then return end
+    local now=timer.curtime()
+    if now < (nextSounds[path] or 0) then return end
+    nextSounds[path]=now+(gap or 0.16)
+    if not sound or not sound.emitSound then return end
+    if sound.canEmitSound and not sound.canEmitSound() then return end
+    -- This executes only in the client realm, so other players hear nothing.
+    pcall(sound.emitSound,path,activeScreen:getPos(),60,pitch or 100,volume or 0.25)
+end
+local function screenPhase(screen)
+    if not screen or not screen:isValid() then return false,0 end
+    local distance=(player():getPos()-screen:getPos()):getLength()
+    local awake=awakeScreens[screen]
+    if distance > SLEEP_DISTANCE then
+        awakeScreens[screen]=nil
+        if activeScreen==screen then displayReady=false end
+        return false,0
+    end
+    if not awake then
+        if distance > WAKE_DISTANCE then return false,0 end
+        awake={start=timer.curtime()};awakeScreens[screen]=awake
+        activeScreen=screen
+        playLocal("buttons/combine_button1.wav",100,0.25,1)
+    end
+    activeScreen=screen
+    local age=timer.curtime()-awake.start
+    if age >= BOOT_TIME and not awake.ready then
+        awake.ready=true
+        playLocal("buttons/button9.wav",115,0.2,0.5)
+        requestWakeSync=true
+    end
+    return true,age
+end
+-- Refresh a short-lived light only while a nearby display is being drawn.
+local screenGlow, nextGlow = nil, 0
+local function updateScreenGlow(screen, age)
+    if not light or not light.create then return end
+    local now = timer.curtime()
+    if now < nextGlow then return end
+    nextGlow = now + 0.08
+    if not hasVisualBudget() then return end
+    local ok = pcall(function()
+        local position = screen:localToWorld(Vector(0, 0, 4))
+        local brightness = 0.25 * math.min(1, age / BOOT_TIME)
+        if not screenGlow then
+            screenGlow = light.create(position, 52, brightness, palette[3])
+            screenGlow:setDieTime(0.16)
+            screenGlow:setDecay(0)
+        end
+        screenGlow:setPos(position)
+        screenGlow:setBrightness(brightness)
+        screenGlow:draw()
+    end)
+    if not ok then nextGlow = now + 1 end
+end
+local nextSleepCheck=0
+hook.add("think","neon_sleep",function()
+    if not next(awakeScreens) or timer.curtime()<nextSleepCheck then return end
+    nextSleepCheck=timer.curtime()+0.2
+    for screen in pairs(awakeScreens) do
+        if not screen:isValid() or (player():getPos()-screen:getPos()):getLength()>SLEEP_DISTANCE then
+            awakeScreens[screen]=nil
+            if activeScreen==screen then displayReady=false end
+        end
+    end
+end)
+local audioRound, audioStep, audioLanding
+net.receive(CHANNEL, function()
+    local incoming = {status = net.readString(), selected = net.readUInt(3), pending = net.readBool(), outOfOrder = net.readBool(), reopenAt = net.readFloat()}
+    if net.readBool() then
+        local round = {game = net.readUInt(3), finished = net.readBool(), start = net.readFloat(),
+            price = net.readUInt(16), prize = net.readUInt(20)}
+        if round.game == 1 then
+            round.values, round.coating = {}, {}
+            for i = 1, 9 do
+                round.values[i], round.coating[i] = net.readUInt(16), {}
+                for cell = 1, COLS * ROWS do round.coating[i][cell] = net.readBool() end
+            end
+        elseif round.game == 2 then
+            round.balls = {}
+            for ball = 1, net.readUInt(7) do
+                local steps = {}
+                for i = 1, 8 do steps[i] = net.readBool() end
+                round.balls[ball] = {steps = steps}
+            end
+        elseif round.game == 3 then
+            round.symbols = {net.readUInt(3), net.readUInt(3), net.readUInt(3)}
+        elseif round.game == 4 then
+            round.level, round.target, round.readyAt = net.readUInt(4), net.readUInt(7), net.readFloat()
+        elseif round.game == 5 then round.number = net.readUInt(6)
+        else
+            round.hand, round.dealer = {}, {}
+            for i = 1, net.readUInt(5) do round.hand[i] = net.readUInt(4) end
+            for i = 1, net.readUInt(5) do round.dealer[i] = net.readUInt(4) end
+        end
+        incoming.round = round
+    end
+    incoming.wallet = net.readString()
+    incoming.paymentErrorId = net.readUInt(16)
+    incoming.betRed = net.readBool()
+    if state.selected ~= incoming.selected then playLocal("buttons/button14.wav",105,0.2) end
+    local old=state.round
+    local round=incoming.round
+    if displayReady and timer.curtime()-lastNearbyRender < 0.5 and round then
+        if not old or old.start~=round.start or old.game~=round.game then
+            if not round.finished then playLocal("buttons/button15.wav",100,0.22) end
+        elseif round.game == 4 and not round.finished and round.level > old.level then
+            playLocal("buttons/button9.wav",110+round.level*4,0.25)
+        elseif round.finished and not old.finished then
+            playLocal(round.prize>0 and "buttons/button9.wav" or "buttons/button10.wav",round.prize>0 and 120 or 90,0.3)
+        end
+    end
+    state = incoming
+end)
+local function request(action)
+    if net.getBytesLeft() < 96 then return false end
+    net.start(CHANNEL); net.writeString(action); net.send()
+    return true
+end
+local lastRender = -10
+local nextPress = 0
+local ballCount, sliderScreen = 1, nil
+local stakeIndex = 1
+local function setStake(x)
+    local index = math.max(1,math.min(PRICE_STOPS,1+math.floor((x-46)*(PRICE_STOPS-1)/252+0.5)))
+    if index ~= stakeIndex then
+        stakeIndex = index
+        playLocal("buttons/lightswitch2.wav",135,0.13,0.09)
+    end
+end
+local function setBallCount(x)
+    local count = math.max(1, math.min(MAX_BALLS, 1 + math.floor((x - 46) * (MAX_BALLS - 1) / 252 + 0.5)))
+    if count ~= ballCount then
+        ballCount = count
+        playLocal("buttons/lightswitch2.wav", 135, 0.13, 0.09)
+    end
+end
+local lastPoint, lastScreen
+local historyOpen, historyData, historyError = false, nil, nil
+local function readHistory(paths)
+    local history, found
+    for _, path in ipairs(paths) do
+        if file.exists(path) then
+            found = true
+            local ok, data = pcall(function() return json.decode(file.read(path), true) end)
+            if ok and type(data) == "table" and type(data.revision) == "number"
+                and type(data.net) == "number" and type(data.wins) == "table"
+                and type(data.receipts) == "table" and (not history or data.revision > history.revision) then
+                history = data
+            end
+        end
+    end
+    assert(history or not found, "Unreadable arcade history")
+    return history or {revision = 0, net = 0, wins = {}, receipts = {}}
+end
+if player() == owner() then
+    setupPermissionRequest({"file.read", "file.write", "file.exists"}, "Save arcade win history on this computer", true)
+    local key = "arcade_history_economy_" .. game.getIPAddress():gsub("[^%w_-]", "_") .. "_" .. owner():getSteamID64()
+    local paths = {key .. "_a.json", key .. "_b.json"}
+    local function canSaveHistory()
+        return hasPermission("file.read") and hasPermission("file.write") and hasPermission("file.exists")
+    end
+    timer.create("arcade_history_refresh", 1, 0, function()
+        if not historyOpen then return end
+        if not canSaveHistory() then
+            historyError = "Grant file permissions to save arcade history."
+            return
+        end
+        local ok, data = pcall(readHistory, paths)
+        if ok then historyData, historyError = data, nil
+        else historyError = "Could not read saved arcade history." end
+    end)
+    net.receive(CHANNEL .. "_history", function()
+        if not canSaveHistory() then return end
+        local session, seq = net.readString(), net.readUInt(32)
+        local result = {name = net.readString(), game = net.readString(),
+            stake = net.readUInt(32), payout = net.readUInt(32)}
+        local ok, data = pcall(function()
+            local history = readHistory(paths)
+            if seq <= (history.receipts[session] or 0) then return history end
+            history.net = history.net + result.payout - result.stake
+            if result.payout > result.stake then
+                table.insert(history.wins, 1, result)
+                if #history.wins > 8 then table.remove(history.wins) end
+            end
+            history.receipts[session] = seq
+            history.revision = history.revision + 1
+            local path = paths[history.revision % 2 + 1]
+            local raw = json.encode(history)
+            file.write(path, raw)
+            assert(file.read(path) == raw, "Arcade history write failed")
+            return history
+        end)
+        if not ok then
+            historyError = "Could not save arcade history. Retrying."
+            return
+        end
+        historyData, historyError = data, nil
+        if net.getBytesLeft() < 128 then return end
+        net.start(CHANNEL .. "_history_ack")
+        net.writeString(session)
+        net.writeUInt(seq, 32)
+        net.send()
+    end)
+end
+
+local function useAt(user, usedScreen)
+    if user ~= player() or not usedScreen or not usedScreen:isValid() then return end
+    local awake,age=screenPhase(usedScreen)
+    if not awake or age<BOOT_TIME then return end
+    if timer.curtime() < nextPress then return end
+    local x, y = render.cursorPos(user, usedScreen)
+    if not x or not y then return end
+    if user == owner() and x >= 20 and x <= 152 and y >= 3 and y < 20 then
+        historyOpen = not historyOpen
+        nextPress = timer.curtime() + 0.35
+        playLocal("buttons/button14.wav",105,0.2)
+        return
+    end
+    if historyOpen then return end
+    if user == owner() and x >= 330 and x <= 492 and y >= 3 and y < 20 then
+        if request("toggle_service") then
+            nextPress = timer.curtime() + 0.35
+            playLocal("buttons/button14.wav",105,0.2)
+        end
+        return
+    end
+    if state.outOfOrder and (y < 164 or not state.round or state.round.finished) then return end
+    local action
+    if y >= 394 and y <= 432 and x >= 20 and x <= 492 then
+        if state.selected == 4 and state.round and not state.round.finished then
+            if x >= 264 then action = "cashout"
+            elseif x <= 248 and timer.curtime() >= state.round.readyAt then
+                action = "double_" .. state.round.level
+            end
+        elseif state.selected == 5 then action = x < 256 and "red" or "black"
+        elseif state.selected == 6 then action = x < 256 and "hit" or "stand" end
+    end
+    if state.selected == 2 and y >= 76 and y <= 120 then
+        if x >= 20 and x <= 324 then
+            setBallCount(x)
+            sliderScreen = usedScreen
+            return
+        elseif x >= 340 and x <= 492 then
+            action = "buy_" .. ballCount
+        end
+    end
+    if state.selected ~= 2 and y >= 76 and y <= 120 then
+        if x >= 20 and x <= 324 then
+            setStake(x)
+            sliderScreen = usedScreen
+            return
+        elseif x >= 340 and x <= 492 then
+            action = "buy_" .. stakeIndex
+        end
+    end
+    if action then
+        nextPress = timer.curtime() + 0.18
+        if request(action) then playLocal("buttons/button14.wav",105,0.2) end
+    end
+end
+hook.add("starfallused", "neon_press", useAt)
+timer.create("neon_sync", 2, 0, function()
+    if displayReady and timer.curtime() - lastRender < 3 then request("sync") end
+end)
+hook.add("think", "neon_drag", function()
+    if not displayReady or timer.curtime()-lastRender > 0.5 then return end
+    if requestWakeSync then requestWakeSync=not request("sync") end
+    if historyOpen then return end
+    if not player():keyDown(IN_KEY.USE) then
+        lastPoint, sliderScreen = nil, nil
+        return
+    end
+    if sliderScreen then
+        if sliderScreen:isValid() and player():getEyeTrace().Entity == sliderScreen then
+            local x = render.cursorPos(player(), sliderScreen)
+            if x then
+                if state.selected == 2 then setBallCount(x)
+                else setStake(x) end
+            end
+        end
+        return
+    end
+    if state.selected ~= 1 or not state.round or state.round.finished then return end
+    if timer.curtime() < nextPress then return end
+    local usedScreen = player():getEyeTrace().Entity
+    if not usedScreen or not usedScreen:isValid() or usedScreen:getClass() ~= "starfall_screen" then return end
+    local x, y = render.cursorPos(player(), usedScreen)
+    if not x or not y or x < 32 or x >= 480 or y < 180 or y >= 382 then return end
+    local point = math.floor(x) .. "_" .. math.floor(y)
+    if point == lastPoint and usedScreen == lastScreen then return end
+    nextPress = timer.curtime() + 0.1
+    if request("rub_" .. point) then
+        lastPoint, lastScreen = point, usedScreen
+        playLocal("physics/cardboard/cardboard_box_impact_soft1.wav",145,0.12,0.22)
+    end
+end)
+local ink = palette[7]
+local textColor = palette[8]
+local muted = palette[9]
+local function rect(x,y,w,h,color)
+    render.setColor(color); render.drawRect(x,y,w,h)
+end
+local function text(x,y,value,color,font,align)
+    render.setFont(font or normal); render.setColor(color or textColor)
+    render.drawText(x,y,value,align or 0)
+end
+local function circle(x,y,r,color)
+    render.setColor(color); render.drawFilledCircle(x,y,r)
+end
+local function drawScratch(round)
+    for i = 1, 9 do
+        local x,y = panelOrigin(i)
+        rect(x,y,144,62,brass)
+        rect(x+2,y+2,140,58,palette[10])
+        text(x+16,y+19,round and ("$"..round.values[i]) or "---",palette[11])
+        if round and not round.finished then
+            local cleared = round.coating[i]
+            for row = 0, ROWS-1 do
+                local col = 0
+                while col < COLS do
+                    if cleared[row*COLS+col+1] then col=col+1
+                    else
+                        local first=col
+                        repeat col=col+1 until col==COLS or cleared[row*COLS+col+1]
+                        rect(x+first*CW,y+row*CH,(col-first)*CW,CH,
+                            row%2==0 and palette[12] or palette[13])
+                    end
+                end
+            end
+        end
+    end
+    text(24,402,"Match 3 across - 1x, 2x, 5x or 10x",brass)
+    text(24,431,"50% payout / 15% profit - Hold E + move",muted,tiny)
+end
+local function drawPlinko(round)
+    for row=0,7 do
+        for col=0,row do circle(256+(col-row/2)*48,189+row*22,3,muted) end
+    end
+    for i,mult in ipairs(PLINKO_PAY) do
+        local x=40+(i-1)*48
+        rect(x,370,44,34,i==5 and palette[14] or palette[15])
+        text(x+22,379,tostring(mult).."x",i==5 and ruby or gold,tiny,1)
+    end
+    if round then
+        local elapsed = timer.curtime() - round.start
+        local count = #round.balls
+        local spacing = ballSpacing(count)
+        local first = round.finished and math.max(1,count-8)
+            or math.max(1,math.min(count,math.floor((elapsed-DURATIONS[2]-0.6)/spacing)+1))
+        local last = round.finished and count or math.min(count,math.floor(elapsed/spacing)+1)
+        for index=first,last do
+            local ball = round.balls[index]
+            local age = round.finished and DURATIONS[2] or elapsed-(index-1)*spacing
+            local x, y = plinkoPosition(ball.steps, age)
+            if x then
+                if age < DURATIONS[2] and #round.balls <= 12 then
+                    for trail = 3, 1, -1 do
+                        local tx, ty = plinkoPosition(ball.steps, age - trail * 0.035)
+                        if tx then circle(tx,ty,2,palette[16]) end
+                    end
+                end
+                local offset = age >= DURATIONS[2] and ((index-1)%5-2)*3 or 0
+                circle(x+offset,y,7,palette[17])
+                circle(x+offset,y,5,palette[18])
+            end
+        end
+    end
+    text(24,420,"$" .. BALL_COST .. " per ball - Edge pockets pay $" .. (BALL_COST * PLINKO_PAY[1]),brass)
+    text(24,446,"Winnings are paid after the last ball lands.",muted,tiny)
+end
+-- Local vector artwork: no HTTP, materials, or extra asset permissions.
+local function slotSymbol(cx, cy, symbol)
+    if symbol == 1 then
+        -- Twin cherries with curved stems and a leaf.
+        for i = 0, 16 do
+            local t = i / 16
+            local bend = math.sin(t * math.pi)
+            circle(cx - 19 + 33 * t - 7 * bend, cy + 5 - 36 * t, 2, palette[19])
+            circle(cx + 18 - 4 * t + 9 * bend, cy + 10 - 41 * t, 2, palette[20])
+        end
+        for i = 0, 10 do
+            local t = i / 10
+            circle(cx + 12 - 22 * t, cy - 29 - 5 * math.sin(t * math.pi),
+                1 + 4 * math.sin(t * math.pi), palette[21])
+        end
+        circle(cx-18,cy+18,20,palette[22])
+        circle(cx+18,cy+22,20,palette[22])
+        circle(cx-19,cy+15,18,palette[23])
+        circle(cx+17,cy+19,18,palette[24])
+        circle(cx-25,cy+8,5,palette[25])
+        circle(cx+11,cy+12,5,palette[26])
+    elseif symbol == 2 then
+        -- Brass bell, hanging loop, flared body, rim and clapper.
+        circle(cx,cy-31,7,palette[27])
+        circle(cx,cy-31,3,palette[28])
+        circle(cx,cy+29,8,palette[29])
+        circle(cx,cy-8,19,palette[30])
+        for row = 0, 31 do
+            local half = 18 + (row / 31)^2 * 13
+            rect(cx-half,cy-8+row,half*2,1,palette[30])
+        end
+        rect(cx-35,cy+22,70,8,palette[31])
+        rect(cx-34,cy+20,68,5,palette[32])
+        rect(cx-11,cy-12,5,25,palette[33])
+        circle(cx-8,cy-13,3,palette[33])
+    elseif symbol == 3 then
+        -- Classic BAR plaque, inset face and chrome rails.
+        rect(cx-49,cy-24,98,48,palette[34])
+        rect(cx-46,cy-21,92,42,palette[35])
+        rect(cx-42,cy-17,84,3,palette[36])
+        rect(cx-42,cy+14,84,3,palette[37])
+        text(cx,cy-14,"BAR",palette[38],large,1)
+    else
+        -- Bold lucky seven drawn as an outlined enamel emblem.
+        rect(cx-35,cy-33,72,16,palette[39])
+        rect(cx-32,cy-30,66,10,palette[40])
+        for row = 0, 50 do
+            local left = cx + 15 - row * 0.7
+            rect(left-3,cy-18+row,22,1,palette[39])
+            rect(left,cy-18+row,16,1,palette[40])
+        end
+        rect(cx-21,cy+6,47,7,palette[41])
+        rect(cx-28,cy-28,47,2,palette[42])
+        rect(cx+36,cy-27,9,2,palette[43])
+        rect(cx+39,cy-30,2,8,palette[43])
+    end
+end
+local function drawSlots(round)
+    local elapsed=round and math.max(0,timer.curtime()-round.start) or 0
+    for i=1,3 do
+        local x=32+(i-1)*152
+        rect(x,207,144,147,brass)
+        rect(x+3,210,138,141,palette[28])
+        rect(x+3,210,138,12,palette[44])
+        rect(x+3,339,138,12,palette[44])
+        local symbol=round and round.symbols[i] or i
+        if round and not round.finished and elapsed < 1.8+i*0.5 then
+            symbol=(math.floor(elapsed*15)+i)%4+1
+            rect(x+8,222,128,2,muted)
+            rect(x+8,337,128,2,muted)
+        end
+        slotSymbol(x+72,271,symbol)
+        text(x+72,317,SYMBOLS[symbol],muted,tiny,1)
+    end
+    text(24,379,"3 of a kind: CHERRY 6x / BELL 8x",brass)
+    text(24,408,"BAR 10x / SEVEN 16x - Any pair: 0.5x",brass)
+    text(24,441,"Triple: 6.25% - Exactly one pair: 56.25%",muted,tiny)
+end
+local function drawDouble(round)
+    local active = round and not round.finished
+    local level = round and round.level or 0
+    local amount = round and ("$" .. round.prize) or "---"
+    local headline = level == JACKPOT_LEVEL and "JACKPOT" or (round and round.prize == 0 and "BUST" or "POT")
+    text(256,179,headline,gold,normal,1)
+    text(256,208,amount,textColor,heading,1)
+    for i=1,JACKPOT_LEVEL do
+        rect(30+(i-1)*46,261,38,8,i<=level and palette[3] or palette[48])
+    end
+    text(256,279,level .. " / " .. JACKPOT_LEVEL .. " DOUBLES",muted,tiny,1)
+    rect(30,325,452,26,palette[48])
+    local now = timer.curtime()
+    local ready = active and now >= round.readyAt
+    if active then
+        local target, radius = round.target / 100, targetRadius(round)
+        rect(30+(target-radius)*452,325,2*radius*452,26,palette[3])
+        rect(28+markerPosition(round,now)*452,318,4,40,textColor)
+    end
+    rect(20,394,228,38,ready and palette[47] or palette[48])
+    rect(264,394,228,38,active and palette[47] or palette[48])
+    text(134,405,active and not ready and "GET READY" or "DOUBLE",textColor,normal,1)
+    text(378,405,"CASH OUT",textColor,normal,1)
+    text(256,444,"Press E when the marker is inside the blue zone.",muted,tiny,1)
+end
+
+local function option(x, title, selected)
+    rect(x,394,228,38,selected and palette[47] or palette[48])
+    text(x+114,405,title,textColor,normal,1)
+end
+
+local WHEEL_ORDER = {0,32,15,19,4,21,2,25,17,34,6,27,13,36,11,30,8,23,10,
+    5,24,16,33,1,20,14,31,9,22,18,29,7,28,12,35,3,26}
+local WHEEL_SLOT = {}
+for i, number in ipairs(WHEEL_ORDER) do WHEEL_SLOT[number] = i - 1 end
+local pocketFont = render.createFont("Arial", 10, 700)
+local WHEEL_STEP = 2 * math.pi / #WHEEL_ORDER
+local function pocketColor(number)
+    if number == 0 then return palette[49] end
+    return RED_NUMBERS[number] and palette[50] or palette[51]
+end
+
+local function drawRoulette(round)
+    local progress = round and math.max(0, math.min(1, (timer.curtime()-round.start)/DURATIONS[5])) or 0
+    if round and round.finished then progress = 1 end
+    local landed = round and progress >= 1
+    local target = round and WHEEL_SLOT[round.number] * WHEEL_STEP or 0
+    local ease = 1 - (1-progress)^3
+    local rotation = -math.pi/2 + (6*math.pi - target) * ease
+    local cx, cy = 256, 278
+    circle(cx,cy,106,palette[52])
+    circle(cx,cy,103,palette[53])
+    circle(cx,cy,97,palette[54])
+    circle(cx,cy,94,palette[53])
+    circle(cx,cy,86,palette[55])
+    circle(cx,cy,61,palette[53])
+    for i, number in ipairs(WHEEL_ORDER) do
+        local angle = rotation + (i-1)*WHEEL_STEP
+        local x, y = cx+math.cos(angle)*74, cy+math.sin(angle)*74
+        if landed and number == round.number then circle(x,y,8,gold) end
+        circle(x,y,6,pocketColor(number))
+        text(x,y-5,tostring(number),textColor,pocketFont,1)
+    end
+    if round then
+        local drop = math.max(0,(progress-0.74)/0.26)
+        local radius = 98 - 24*drop*drop
+        local angle = -math.pi/2 - 12*math.pi*(1-ease)
+        local x, y = cx+math.cos(angle)*radius, cy+math.sin(angle)*radius
+        circle(x+1,y+1,5,palette[56])
+        circle(x,y,4,palette[57])
+    end
+    if landed then
+        local number = round.number
+        text(cx,252,tostring(number),textColor,heading,1)
+        text(cx,295,number==0 and "GREEN" or (RED_NUMBERS[number] and "RED" or "BLACK"),muted,tiny,1)
+    else
+        text(cx,268,round and "SPINNING" or "ROULETTE",gold,tiny,1)
+    end
+    option(20,"Bet Red",state.betRed ~= false)
+    option(264,"Bet Black",state.betRed == false)
+    text(256,448,"Match the color to receive 2x. Zero loses.",muted,tiny,1)
+end
+
+local function drawBlackjack(round)
+    local ranks = {[1]="A",[11]="J",[12]="Q",[13]="K"}
+    local function hand(cards, y)
+        for i, card in ipairs(cards) do
+            local x=26+(i-1)*36
+            rect(x,y,32,45,palette[58])
+            text(x+16,y+12,ranks[card] or tostring(card),textColor,normal,1)
+        end
+    end
+    text(26,181,"Dealer",gold,normal)
+    text(26,287,"Your hand" .. (round and ("  |  " .. handTotal(round.hand)) or ""),gold,normal)
+    if round then
+        hand(round.dealer,212)
+        if not round.finished then
+            rect(62,212,32,45,palette[47])
+            text(78,224,"?",textColor,normal,1)
+        end
+        hand(round.hand,318)
+    end
+    option(20,"Hit",false)
+    option(264,"Stand",false)
+    text(256,448,"Dealer stands on 17. Wins pay 2x. Ties return the stake.",muted,tiny,1)
+end
+
+local notePaper = Color(255,224,120)
+local noteFold = Color(225,186,83)
+local noteTape = Color(255,241,183)
+local noteInk = Color(55,42,29)
+local noteShadow = Color(0,0,0,95)
+local function drawHistoryButton()
+    if player() ~= owner() then return end
+    rect(20,3,132,17,noteInk)
+    text(86,4,historyOpen and "Back to cabinet" or "Win history",notePaper,tiny,1)
+end
+local function drawHistory()
+    rect(0,0,512,512,palette[1])
+    drawHistoryButton()
+    text(24,32,"ARCADE WIN HISTORY",textColor,heading)
+    if historyError or not historyData then
+        text(24,89,historyError or "Loading saved history...",muted,tiny)
+        return
+    end
+    text(24,85,"Player net total: " .. tostring(historyData.net) .. " in-game dollars",gold,normal)
+    text(24,114,"Recent profitable rounds",muted,tiny)
+    local y = 143
+    for _, win in ipairs(historyData.wins) do
+        text(24,y,win.name:sub(1,28) .. "  /  " .. win.game,textColor,tiny)
+        text(24,y+17,"Bet " .. win.stake .. "  |  Paid " .. win.payout,muted,tiny)
+        text(488,y+17,"+" .. (win.payout-win.stake),gold,tiny,2)
+        y = y+43
+    end
+    if #historyData.wins == 0 then text(24,y,"No wins recorded yet.",muted,tiny) end
+end
+local function drawServiceButton()
+    if player() ~= owner() then return end
+    drawHistoryButton()
+    rect(330,3,162,17,noteInk)
+    text(411,4,state.outOfOrder and "Put back in service" or "Set out of order",notePaper,tiny,1)
+end
+local function drawServiceNote(x,y,w,h,font)
+    rect(x+4,y+5,w,h,noteShadow)
+    rect(x,y,w,h,notePaper)
+    rect(x+w-13,y+h-5,13,5,noteFold)
+    rect(x+w/2-29,y-4,58,8,noteTape)
+    local center = y+h/2
+    if state.reopenAt > 0 then
+        local seconds = math.max(0,math.ceil(state.reopenAt-timer.curtime()))
+        text(x+w/2,center-(font==heading and 26 or 14),"OUT OF ORDER",noteInk,font,1)
+        text(x+w/2,center+(font==heading and 15 or 2),
+            string.format("Reopens in %d:%02d",math.floor(seconds/60),seconds%60),noteInk,tiny,1)
+    else
+        text(x+w/2,center-(font==heading and 15 or 7),"OUT OF ORDER",noteInk,font,1)
+    end
+end
+
+local lastPaymentErrorId
+local hints = {"Hold E and move to scratch the coating.", "Hold E and aim along the slider to set ball count.",
+        "Choose a stake to spin the reels.", "Choose a stake and press E on Bet.",
+        "Pick a color, then choose a stake.", "Choose a stake to deal. Hit or Stand to play."}
+hook.add("render", "neon_screen", function()
+    local screen = render.getScreenEntity()
+    local awake,age=screenPhase(screen)
+    if not awake then
+        displayReady=false
+        rect(0,0,512,512,palette[59])
+        return
+    end
+    updateScreenGlow(screen, age)
+    lastNearbyRender=timer.curtime()
+    if age<BOOT_TIME then
+        displayReady=false
+        rect(0,0,512,512,palette[60])
+        local progress=math.min(1,age/BOOT_TIME)
+        rect(40,220,432,2,palette[61])
+        text(40,177,"SYSTEM STARTUP",gold,heading)
+        text(40,244,progress<0.5 and "Initializing display..." or "Loading games...",muted,tiny)
+        rect(40,282,432,7,palette[62])
+        rect(40,282,432*progress,7,palette[3])
+        return
+    end
+    displayReady=true
+    lastRender=timer.curtime()
+    if historyOpen then drawHistory(); return end
+    if state.outOfOrder and not state.pending and (not state.round or state.round.finished) then
+        rect(0,0,512,512,palette[1])
+        drawServiceNote(92,158,328,178,heading)
+        if state.round and state.status then
+            text(256,480,state.status,textColor,tiny,1)
+        end
+        drawServiceButton()
+        return
+    end
+    local current=state.round
+    if current and current.game>=2 and current.game<=5 and current.game~=4
+        and (not current.finished or audioRound~=current.start or audioLanding~=math.huge) then
+        local id=current.start
+        if audioRound~=id then
+            audioRound,audioStep,audioLanding=id,0,0
+            if current.finished then audioStep,audioLanding=math.huge,math.huge end
+        end
+        local elapsed=timer.curtime()-current.start
+        local step, landings = 0, 0
+        local cue, pitch, volume, gap = "buttons/lightswitch2.wav", 105, 0.16, 0.09
+        if current.game==2 then
+            cue, pitch = "physics/plastic/plastic_box_impact_soft1.wav", 95
+            volume, gap = #current.balls > 12 and 0.07 or 0.11, 0.19
+            local count = #current.balls
+            local spacing = ballSpacing(count)
+            for hop=0,7 do
+                step=step+math.max(0,math.min(count,math.floor((elapsed-0.3-hop*0.45)/spacing)+1))
+            end
+            landings=current.finished and count
+                or math.max(0,math.min(count,math.floor((elapsed-DURATIONS[2])/spacing)+1))
+        elseif current.game==3 then
+            step=math.floor(math.max(0,math.min(elapsed,DURATIONS[3]))/0.18)
+            for i=1,3 do if elapsed>=1.8+i*0.5 then landings=landings+1 end end
+        elseif current.game==5 then
+            local progress = math.max(0,math.min(1,elapsed/DURATIONS[5]))
+            local travel = 18*math.pi - WHEEL_SLOT[current.number]*WHEEL_STEP
+            step = math.floor(travel * (1-(1-progress)^3) / WHEEL_STEP)
+            cue, pitch = "buttons/lightswitch2.wav", 125
+            volume, gap = 0.1, 0.085
+            if current.finished or progress>=1 then landings=1 end
+        else
+            step=math.floor(math.max(0,math.min(elapsed,DURATIONS[current.game]))/0.22)
+            cue, pitch = "physics/wood/wood_box_impact_soft1.wav", 135
+            if current.finished or elapsed>=DURATIONS[current.game] then landings=1 end
+        end
+        if step>audioStep and not current.finished then playLocal(cue,pitch,volume,gap) end
+        if landings>audioLanding then
+            playLocal(current.game==2 and "physics/plastic/plastic_box_impact_soft2.wav" or "buttons/button16.wav",100,current.game==2 and 0.14 or 0.23,current.game==2 and 0.25 or 0.12)
+        end
+        audioStep=math.max(audioStep,step)
+        audioLanding=current.finished and math.huge or math.max(audioLanding,landings)
+    end
+    rect(0,0,512,512,palette[1])
+    rect(0,0,512,3,palette[3])
+    rect(20,18,472,44,palette[1])
+    rect(20,60,472,2,palette[3])
+    text(256,25,GAMES[MACHINE_GAME],textColor,heading,1)
+    local ballGame = state.selected==2
+    if not ballGame then
+        rect(20,76,304,44,Color(27,37,51))
+        rect(46,91,252,2,muted)
+        for index=1,PRICE_STOPS do
+            local x=46+(index-1)*252/(PRICE_STOPS-1)
+            rect(x,88,1,8,muted)
+        end
+        circle(46+(stakeIndex-1)*252/(PRICE_STOPS-1),92,6,gold)
+        text(46,103,"50",muted,tiny,1)
+        text(172,103,tostring(PRICES[stakeIndex]),gold,tiny,1)
+        text(298,103,"1000",muted,tiny,1)
+        rect(340,76,152,44,Color(30,67,111))
+        text(416,89,"Bet "..PRICES[stakeIndex],textColor,normal,1)
+    end
+    if state.selected == 2 then
+        rect(20,76,304,44,palette[48])
+        rect(46,92,252,2,muted)
+        for cost=PRICE_STEP,MAX_BALLS*BALL_COST,PRICE_STEP do
+            local x=46+(cost/BALL_COST-1)*252/(MAX_BALLS-1)
+            rect(x,88,1,8,muted)
+        end
+        local knob = 46 + (ballCount - 1) * 252 / (MAX_BALLS - 1)
+        circle(knob,93,6,gold)
+        text(46,103,"1",muted,tiny,1)
+        text(172,103,ballCount .. (ballCount == 1 and " ball" or " balls"),gold,tiny,1)
+        text(298,103,tostring(MAX_BALLS),muted,tiny,1)
+        rect(340,76,152,44,palette[47])
+        text(416,89,"Drop / $" .. (ballCount * BALL_COST),textColor,normal,1)
+    end
+    text(20,132,player() == owner() and "Owner simulation" or hints[state.selected],muted,tiny)
+    text(492,149,state.wallet or "Reading wallet...",gold,tiny,2)
+    rect(20,164,472,1,palette[63])
+    local round=state.round
+    if state.selected==1 then drawScratch(round)
+    elseif state.selected==2 then drawPlinko(round)
+    elseif state.selected==3 then drawSlots(round)
+    elseif state.selected==4 then drawDouble(round)
+    elseif state.selected==5 then drawRoulette(round)
+    else drawBlackjack(round) end
+    rect(20,468,472,1,palette[64])
+    local status = state.status or "Select a stake. Press E to play."
+    if status:sub(1, 14) == "Payment error:" then
+        if state.paymentErrorId ~= lastPaymentErrorId then
+            lastPaymentErrorId = state.paymentErrorId
+            playLocal("buttons/button10.wav", 85, 0.28)
+        end
+        rect(20,473,472,27,palette[65])
+        rect(20,473,4,27,palette[66])
+        text(33,480,status,palette[67],tiny)
+    else
+        rect(20,478,4,16,palette[68])
+        text(33,480,status,textColor,tiny)
+    end
+    rect(0,509,512,3,palette[69])
+    if state.outOfOrder then drawServiceNote(340,76,152,44,tiny) end
+    drawServiceButton()
+end)
+
