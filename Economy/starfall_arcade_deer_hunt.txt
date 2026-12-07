@@ -1,0 +1,440 @@
+--@name Arcade - Timber Buck Hunt [Free Play]
+--@author Maxwell the cat
+--@shared
+
+-- Place flat on the floor, facing local -Y. Allow props, screen and hologram permissions.
+-- Aim at the screen and tap E to fire. E on the orange button starts/restarts.
+-- Five hunting sites, three shots per site. Bucks score; does end the site.
+-- Free play: personal client-side scores, no money or Casino Chip Trader required.
+-- Screen can also be linked manually if automatic spawning is unavailable.
+local CHIP_VERSION = "1.0"
+local MACHINE_SCALE = 1
+local CABINET_DEPTH = 0.75
+local function cabinetPoint(x,y,z)
+    return Vector(x,y*CABINET_DEPTH,z)
+end
+local SCREEN_MODEL = "models/cheeze/pcb/pcb4.mdl"
+local function collisionBox(x1, y1, z1, x2, y2, z2)
+    local corners = {}
+    for _, x in ipairs({x1, x2}) do
+        for _, y in ipairs({y1, y2}) do
+            for _, z in ipairs({z1, z2}) do
+                corners[#corners+1] = cabinetPoint(x,y,z)
+            end
+        end
+    end
+    return corners
+end
+
+if SERVER then
+    local processor = chip()
+    local collisionCore, machineScreen, coreUnavailable
+    local collisionHulls = {
+        collisionBox(-24,-19,0,24,20,92),
+        collisionBox(-20,-22.5,6,20,-18,43)
+    }
+    local useCustomHull = prop.createCustom ~= nil
+    local nextSetup = 0
+    hook.add("think", "neon_machine_setup", function()
+        if timer.curtime() < nextSetup then return end
+        nextSetup = timer.curtime() + 0.5
+        local ok, err = pcall(function()
+            if not collisionCore and not coreUnavailable then
+                local coreOK, coreError = pcall(function()
+                    local core
+                    if useCustomHull then
+                        core = prop.createCustom(processor:getPos(), processor:getAngles(), collisionHulls, true)
+                        core:setNoDraw(true)
+                    else
+                        core = prop.create(processor:localToWorld(cabinetPoint(0,4,46)),
+                            processor:getAngles(), "models/hunter/blocks/cube05x05x05.mdl", true)
+                        core:setColor(Color(12,16,22))
+                    end
+                    if useCustomHull then
+                        -- The solid hull is what the physgun hits. Make it
+                        -- the root so grabbing it carries the chip and screen.
+                        local attached, parentError = pcall(function() processor:setParent(core) end)
+                        if not attached then
+                            core:remove()
+                            error(parentError)
+                        end
+                    else
+                        core:setParent(processor)
+                    end
+                    collisionCore = core
+                end)
+                if not coreOK then
+                    local message = type(coreError) == "table" and tostring(coreError.message or coreError.msg)
+                        or tostring(coreError)
+                    if message:lower():find("burst", 1, true) then return end
+                    if useCustomHull and not collisionCore then
+                        useCustomHull = false
+                        print("Full arcade collision unavailable; using a smaller collision prop: " .. message)
+                        return
+                    end
+                    coreUnavailable = true
+                    print("Arcade collision core unavailable: " .. message)
+                end
+                return
+            end
+            if not machineScreen then
+                machineScreen = prop.createComponent(processor:localToWorld(cabinetPoint(0,-20,64)),
+                    processor:localToWorldAngles(Angle(90,-90,0)), "starfall_screen",
+                    SCREEN_MODEL, true)
+            end
+            machineScreen:linkComponent(processor)
+            machineScreen:setParent(processor)
+            hook.remove("think", "neon_machine_setup")
+        end)
+        if not ok then
+            local message = type(err) == "table" and tostring(err.message or err.msg) or tostring(err)
+            if not message:lower():find("burst", 1, true) then
+                hook.remove("think", "neon_machine_setup")
+                print("Arcade machine setup: " .. message .. ". You can link a screen manually.")
+            end
+        end
+    end)
+
+    return
+end
+
+-- The visible cabinet is one client-side mesh; the screen is a real server
+-- component. The centered PCB4 display occupies x -16..16 and z 48..80.
+-- The side panel is decorative. Play this machine using its screen.
+local palette = {
+    Color(13,28,20),
+    Color(41,56,48),
+    Color(64,146,96),
+    Color(158,230,174),
+    Color(5,11,20),
+    Color(83,149,231),
+    Color(9,12,17),
+    Color(224,232,241),
+    Color(143,157,176),
+    Color(25,33,44),
+    Color(218,232,250),
+    Color(108,119,134),
+    Color(97,108,123),
+    Color(26,35,48),
+    Color(23,34,48),
+    Color(41,77,120),
+    Color(39,88,149),
+    Color(191,220,255),
+    Color(75,151,102),
+    Color(92,178,116),
+    Color(104,190,115),
+    Color(110,29,48),
+    Color(218,63,88),
+    Color(237,75,96),
+    Color(255,164,177),
+    Color(255,181,189),
+    Color(225,176,69),
+    Color(23,31,42),
+    Color(188,132,37),
+    Color(237,187,73),
+    Color(171,119,30),
+    Color(255,218,122),
+    Color(255,223,137),
+    Color(116,170,237),
+    Color(11,21,36),
+    Color(202,225,255),
+    Color(81,132,197),
+    Color(223,238,255),
+    Color(30,70,124),
+    Color(104,175,255),
+    Color(166,207,255),
+    Color(212,235,255),
+    Color(177,214,255),
+    Color(32,44,60),
+    Color(26,35,47),
+    Color(149,193,250),
+    Color(38,87,58),
+    Color(27,37,51),
+    Color(40,120,88),
+    Color(151,52,65),
+    Color(27,39,57),
+    Color(57,82,116),
+    Color(14,23,35),
+    Color(37,55,79),
+    Color(55,73,98),
+    Color(53,72,96),
+    Color(235,244,255),
+    Color(37,57,81),
+    Color(0,0,0),
+    Color(5,9,14),
+    Color(43,101,174),
+    Color(22,33,48),
+    Color(36,48,65),
+    Color(49,66,88),
+    Color(59,22,31),
+    Color(237,89,99),
+    Color(255,199,202),
+    Color(65,138,231),
+    Color(40,66,102)
+}
+local shellMesh, shellMaterial, shellEntity, shellBuild
+local meshReady, nextBuild = false, 0
+local function hasVisualBudget()
+    return not cpuAverage or not cpuMax or cpuAverage() < cpuMax()*0.65
+end
+hook.add("think", "neon_cabinet", function()
+    local now = timer.curtime()
+    if meshReady or now < nextBuild or not hasVisualBudget() then return end
+    nextBuild = now + 1
+    local ok, err = pcall(function()
+        if not shellMesh and not shellBuild then
+            shellBuild = coroutine.wrap(function()
+                local black, grey = palette[1], palette[2]
+                local blue, pale = palette[3], palette[4]
+                local boxes = {
+                    {Vector(0,0,3),Vector(48,40,6),black},
+                    {Vector(0,16,47),Vector(46,6,88),black},
+                    {Vector(-20,0,46),Vector(7,38,86),grey},
+                    {Vector(20,0,46),Vector(7,38,86),grey},
+                    {Vector(0,0,88),Vector(47,38,8),black},
+                    -- Upper screen cassette and lower game detail panel.
+                    {Vector(-17.5,-20,64),Vector(2,3,35),blue},
+                    {Vector(17.5,-20,64),Vector(2,3,35),blue},
+                    {Vector(0,-20,46.5),Vector(37,3,2),blue},
+                    {Vector(0,-20,81.5),Vector(37,3,2),blue},
+                    {Vector(0,-19,25),Vector(39,2,38),grey},
+                    {Vector(0,-20.25,25),Vector(35,0.5,34),black},
+                    {Vector(0,-20.6,7),Vector(37,0.6,0.8),blue},
+                    {Vector(-22.8,-15,45),Vector(0.7,0.8,73),blue},
+                    {Vector(22.8,-15,45),Vector(0.7,0.8,73),blue}
+                }
+                local function detail(x,y,z,w,d,h,tint)
+                    boxes[#boxes+1]={Vector((x-22)*0.85,y,7+(z-26)*0.62),Vector(w*0.85,d,h*0.62),tint}
+                end
+
+                -- Orange light-gun silhouette and forest badge on the front panel.
+                detail(22,-22,64,25,3,5,Color(235,126,32))
+                detail(15,-22,57,5,3,13,Color(235,126,32))
+                detail(31,-22,65,8,3,3,grey)
+                detail(22,-22,39,24,2,3,pale)
+                local vertices = {}
+                local faces = {{1,2,3,4},{8,7,6,5},{5,6,2,1},{6,7,3,2},{7,8,4,3},{8,5,1,4}}
+                for boxIndex, box in ipairs(boxes) do
+                    local center, half, tint = box[1], box[2]/2, box[3]
+                    local x,y,z=half.x,half.y,half.z
+                    local corners={Vector(-x,-y,-z),Vector(x,-y,-z),Vector(x,y,-z),Vector(-x,y,-z),
+                        Vector(-x,-y,z),Vector(x,-y,z),Vector(x,y,z),Vector(-x,y,z)}
+                    for i, corner in ipairs(corners) do
+                        local p = center+corner
+                        corners[i] = cabinetPoint(p.x,p.y,p.z)*MACHINE_SCALE
+                    end
+                    for side, face in ipairs(faces) do
+                        local shade=side==2 and 1 or (side==3 and 0.95 or 0.78)
+                        local color=Color(tint.r*shade,tint.g*shade,tint.b*shade)
+                        for _, index in ipairs({face[1],face[2],face[3],face[1],face[3],face[4]}) do
+                            vertices[#vertices+1]={pos=corners[index],u=0,v=0,color=color}
+                        end
+                    end
+                    if boxIndex%5 == 0 then coroutine.yield() end
+                end
+                shellMesh=mesh.createFromTable(vertices,true)
+            end)
+        end
+        if shellBuild then
+            shellBuild()
+            if not shellMesh then nextBuild = now; return end
+            shellBuild = nil
+        end
+        if not shellEntity and hologram.canSpawn and not hologram.canSpawn() then return end
+        if not shellMaterial then
+            shellMaterial=material.create("UnlitGeneric")
+            shellMaterial:setTexture("$basetexture","models/debug/debugwhite")
+            shellMaterial:setInt("$flags",16)
+            shellMaterial:recompute()
+        end
+        if not shellEntity then
+            shellEntity=hologram.create(chip():getPos(),chip():getAngles(),
+                "models/hunter/blocks/cube025x025x025.mdl",Vector(1,1,1))
+        end
+        shellEntity:setRenderBounds(cabinetPoint(-25,-27,0),cabinetPoint(25,20,94))
+        shellEntity:setMeshMaterial(shellMaterial)
+        shellEntity:setMesh(shellMesh)
+        shellEntity:setParent(chip())
+        meshReady=true
+        hook.remove("think","neon_cabinet")
+    end)
+    if not ok then
+        shellBuild = nil
+        local message=type(err)=="table" and tostring(err.message or err.msg) or tostring(err)
+        if not message:lower():find("burst",1,true) then
+            hook.remove("think","neon_cabinet")
+            print("Arcade cabinet visuals: "..message)
+        end
+    end
+end)
+
+local titleFont = render.createFont("Arial",30,800)
+local uiFont = render.createFont("Arial",18,700)
+local smallFont = render.createFont("Arial",14,600)
+local cream, orange = Color(255,239,199), Color(245,145,43)
+local sites = {"PINE RIDGE", "AMBER MEADOW", "CEDAR CREEK", "HIGH COUNTRY", "LAST LIGHT"}
+local round, best, nextPress = nil, 0, 0
+local message, messageUntil, flash = "", 0, 0
+local function rect(x,y,w,h,c)
+    render.setColor(c); render.drawRect(x,y,w,h)
+end
+local function circle(x,y,r,c)
+    render.setColor(c); render.drawFilledCircle(x,y,r)
+end
+local function text(x,y,s,c,font,align)
+    render.setColor(c or cream); render.setFont(font or uiFont)
+    render.drawText(x,y,s,align or 0)
+end
+local function line(x,y,x2,y2,c)
+    render.setColor(c); render.drawLine(x,y,x2,y2)
+end
+local function cue(path,pitch)
+    if sound.canEmitSound and not sound.canEmitSound() then return end
+    pcall(sound.emitSound,path,chip():getPos(),65,pitch or 100,0.35)
+end
+local function position(d,age)
+    return d.x + math.sin(age*d.speed+d.phase)*d.travel,
+        d.y + math.sin(age*7+d.phase)*3
+end
+local function newSite(index,score,hits,shots)
+    local now=timer.curtime()
+    round={site=index,score=score or 0,hits=hits or 0,fired=shots or 0,ammo=3,
+        start=now,deadline=now+18,advance=nil,animals={}}
+    for i=1,5 do
+        round.animals[i]={x=80+(i-1)*85,y=210+(i%3)*65,scale=0.68+(i%3)*0.16,
+            speed=0.65+index*0.13,phase=math.random()*6.28,travel=28+index*4,
+            buck=i<=3,points=(i==1 and 300 or i==2 and 200 or 100),hit=false}
+    end
+end
+local function endSite(msg)
+    if not round or round.advance then return end
+    message,messageUntil=msg,timer.curtime()+2
+    round.advance=timer.curtime()+2
+end
+local function update()
+    if not round or round.finished then return end
+    local now=timer.curtime()
+    if round.advance then
+        if now>=round.advance then
+            if round.site==5 then
+                round.finished=true; best=math.max(best,round.score)
+                cue("buttons/button9.wav")
+            else newSite(round.site+1,round.score,round.hits,round.fired) end
+        end
+    elseif now>=round.deadline then endSite("TIME UP") end
+end
+local function fire(x,y)
+    update()
+    if not round or round.finished then
+        if y>=430 then newSite(1); message="" end
+        return
+    end
+    if round.advance or y<110 or y>420 then return end
+    round.ammo=round.ammo-1; round.fired=round.fired+1
+    flash=timer.curtime()+0.08
+    cue("weapons/357/357_fire2.wav",115)
+    local target
+    -- Foreground animals are drawn last and selected first.
+    for i=#round.animals,1,-1 do
+        local d=round.animals[i]
+        local dx,dy=position(d,timer.curtime()-round.start)
+        local s=d.scale
+        if not d.hit and (((x-dx)/(31*s))^2+((y-dy)/(17*s))^2<=1
+            or ((x-(dx+29*s))/(12*s))^2+((y-(dy-23*s))/(13*s))^2<=1) then
+            target=d;break
+        end
+    end
+    if target then
+        target.hit=true
+        if not target.buck then
+            round.score=math.max(0,round.score-200);endSite("DOE HIT! -200 / SITE OVER")
+            cue("buttons/button10.wav",85);return
+        end
+        round.hits=round.hits+1;round.score=round.score+target.points
+        message,messageUntil="BUCK +"..target.points,timer.curtime()+0.9
+    else message,messageUntil="MISSED",timer.curtime()+0.7 end
+    if round.ammo==0 then endSite("HUNT COMPLETE") end
+end
+hook.add("starfallused","timber_trigger",function(user,screen)
+    if user~=player() or not screen or not screen:isValid() then return end
+    if (user:getPos()-chip():getPos()):getLength()>220 then return end
+    if timer.curtime()<nextPress then return end
+    local x,y=render.cursorPos(user,screen)
+    if not x or not y then return end
+    nextPress=timer.curtime()+0.28
+    fire(x,y)
+end)
+local function deer(d,age)
+    if d.hit then return end
+    local x,y=position(d,age);local s=d.scale
+    local brown=d.buck and Color(137,86,43) or Color(181,126,74)
+    local function stroke(a,b,c,e,col) line(x+a*s,y+b*s,x+c*s,y+e*s,col) end
+    -- Elliptical torso made from overlapping circles, animated legs and raised neck.
+    for k=-18,18,6 do circle(x+k*s,y,14*s,brown) end
+    for k=-20,20,40 do
+        local swing=math.sin(age*9+d.phase+k)*7
+        stroke(k,8,k+swing,37,brown);stroke(k+4,8,k+4-swing,35,brown)
+    end
+    stroke(21,-3,29,-23,brown)
+    circle(x+29*s,y-23*s,11*s,brown)
+    circle(x+39*s,y-22*s,6*s,brown)
+    circle(x+32*s,y-26*s,2*s,Color(20,16,12))
+    stroke(25,-29,20,-40,brown);stroke(-28,-3,-37,-13,cream)
+    if d.buck then
+        for _,offset in ipairs({22,31}) do
+            stroke(offset,-30,offset-7,-55,cream)
+            stroke(offset-4,-43,offset-14,-48,cream)
+            stroke(offset-6,-49,offset-2,-58,cream)
+        end
+    end
+end
+hook.add("render","timber_screen",function()
+    update()
+    rect(0,0,512,512,Color(18,29,21))
+    text(256,16,"TIMBER BUCK HUNT",orange,titleFont,1)
+    text(256,56,"FREE PLAY  /  BEST "..best,cream,smallFont,1)
+    rect(0,110,512,310,Color(139,178,171))
+    circle(415,153,27,Color(250,219,139))
+    for layer=1,3 do
+        local ground=210+layer*56
+        rect(0,ground,512,420-ground,Color(44+layer*13,79+layer*9,48))
+        for i=0,10 do
+            local tx=(i*59+layer*23)%530
+            rect(tx,ground-75,7,80,Color(64,58,38))
+            for k=0,3 do
+                rect(tx-22+k*4,ground-72+k*13,50-k*8,18,Color(25+layer*9,64+layer*8,40))
+            end
+        end
+    end
+    if round then
+        text(16,85,sites[round.site],cream,smallFont)
+        text(496,85,"SCORE "..round.score,orange,uiFont,2)
+        if not round.finished then
+            for _,d in ipairs(round.animals) do deer(d,timer.curtime()-round.start) end
+            text(16,124,"SHOTS "..round.ammo,Color(20,35,24),uiFont)
+            text(496,124,tostring(math.max(0,math.ceil(round.deadline-timer.curtime()))).."s",Color(20,35,24),uiFont,2)
+        end
+    end
+    if not round or round.finished then
+        rect(45,179,422,183,Color(19,35,27))
+        text(256,195,round and "TRIP COMPLETE" or "FIVE SITES / THREE SHOTS",orange,titleFont,1)
+        text(256,243,round and ("SCORE "..round.score.." / BUCKS "..round.hits.." OF 15") or "Aim at a buck. Tap E to shoot.",cream,uiFont,1)
+        text(256,277,"Look for antlers. Avoid the does!",cream,uiFont,1)
+        text(256,312,"Bucks: 100-300 / Does: -200 + end site",cream,smallFont,1)
+        rect(65,434,382,48,orange)
+        text(256,449,round and "E / HUNT AGAIN" or "E / START HUNT",Color(20,32,22),uiFont,1)
+    else
+        text(256,445,round.advance and "NEXT SITE..." or "AIM + TAP E / SHOOT BUCKS ONLY",orange,uiFont,1)
+    end
+    if timer.curtime()<messageUntil then
+        rect(65,376,382,36,Color(19,35,27));text(256,386,message,orange,uiFont,1)
+    end
+    local screen=render.getScreenEntity()
+    local x,y=render.cursorPos(player(),screen)
+    if x and y and y>=110 and y<=420 then
+        line(x-12,y,x-4,y,cream);line(x+4,y,x+12,y,cream)
+        line(x,y-12,x,y-4,cream);line(x,y+4,x,y+12,cream)
+    end
+    if timer.curtime()<flash then rect(0,110,512,310,Color(255,233,180,95)) end
+    text(256,493,"MAXWELL THE CAT / v"..CHIP_VERSION,cream,smallFont,1)
+end)
