@@ -1,0 +1,551 @@
+--@name Arcade - Neon Maze Chase [Free Play]
+--@author Maxwell the cat
+--@shared
+
+-- Place flat on the floor, facing local -Y. Allow props, holograms and input/HUD permissions.
+-- E on the screen starts/resumes keyboard controls. Arrow keys or WASD steer.
+-- P pauses; H releases keyboard controls. Walk away to pause automatically.
+-- E on the four bottom arrows is an alternative to keyboard input.
+-- Personal free-play game: 3 lives, power pellets, four ghosts, increasing levels.
+-- No external images, sounds, downloads, casino trader or wallet are required.
+local CHIP_VERSION = "1.0"
+local MACHINE_SCALE = 1
+local CABINET_DEPTH = 0.75
+local function cabinetPoint(x,y,z)
+    return Vector(x,y*CABINET_DEPTH,z)
+end
+local SCREEN_MODEL = "models/cheeze/pcb/pcb4.mdl"
+local function collisionBox(x1, y1, z1, x2, y2, z2)
+    local corners = {}
+    for _, x in ipairs({x1, x2}) do
+        for _, y in ipairs({y1, y2}) do
+            for _, z in ipairs({z1, z2}) do
+                corners[#corners+1] = cabinetPoint(x,y,z)
+            end
+        end
+    end
+    return corners
+end
+
+if SERVER then
+    local processor = chip()
+    local collisionCore, machineScreen, coreUnavailable
+    local collisionHulls = {
+        collisionBox(-24,-19,0,24,20,92),
+        collisionBox(-20,-22.5,6,20,-18,43)
+    }
+    local useCustomHull = prop.createCustom ~= nil
+    local nextSetup = 0
+    hook.add("think", "neon_machine_setup", function()
+        if timer.curtime() < nextSetup then return end
+        nextSetup = timer.curtime() + 0.5
+        local ok, err = pcall(function()
+            if not collisionCore and not coreUnavailable then
+                local coreOK, coreError = pcall(function()
+                    local core
+                    if useCustomHull then
+                        core = prop.createCustom(processor:getPos(), processor:getAngles(), collisionHulls, true)
+                        core:setNoDraw(true)
+                    else
+                        core = prop.create(processor:localToWorld(cabinetPoint(0,4,46)),
+                            processor:getAngles(), "models/hunter/blocks/cube05x05x05.mdl", true)
+                        core:setColor(Color(12,16,22))
+                    end
+                    if useCustomHull then
+                        -- The solid hull is what the physgun hits. Make it
+                        -- the root so grabbing it carries the chip and screen.
+                        local attached, parentError = pcall(function() processor:setParent(core) end)
+                        if not attached then
+                            core:remove()
+                            error(parentError)
+                        end
+                    else
+                        core:setParent(processor)
+                    end
+                    collisionCore = core
+                end)
+                if not coreOK then
+                    local message = type(coreError) == "table" and tostring(coreError.message or coreError.msg)
+                        or tostring(coreError)
+                    if message:lower():find("burst", 1, true) then return end
+                    if useCustomHull and not collisionCore then
+                        useCustomHull = false
+                        print("Full arcade collision unavailable; using a smaller collision prop: " .. message)
+                        return
+                    end
+                    coreUnavailable = true
+                    print("Arcade collision core unavailable: " .. message)
+                end
+                return
+            end
+            if not machineScreen then
+                machineScreen = prop.createComponent(processor:localToWorld(cabinetPoint(0,-20,64)),
+                    processor:localToWorldAngles(Angle(90,-90,0)), "starfall_screen",
+                    SCREEN_MODEL, true)
+            end
+            machineScreen:linkComponent(processor)
+            machineScreen:setParent(processor)
+            hook.remove("think", "neon_machine_setup")
+        end)
+        if not ok then
+            local message = type(err) == "table" and tostring(err.message or err.msg) or tostring(err)
+            if not message:lower():find("burst", 1, true) then
+                hook.remove("think", "neon_machine_setup")
+                print("Arcade machine setup: " .. message .. ". You can link a screen manually.")
+            end
+        end
+    end)
+
+    return
+end
+
+-- The visible cabinet is one client-side mesh; the screen is a real server
+-- component. The centered PCB4 display occupies x -16..16 and z 48..80.
+-- The side panel is decorative. Play this machine using its screen.
+local palette = {
+    Color(9,12,29),
+    Color(27,31,65),
+    Color(247,195,41),
+    Color(255,240,136),
+    Color(5,11,20),
+    Color(83,149,231),
+    Color(9,12,17),
+    Color(224,232,241),
+    Color(143,157,176),
+    Color(25,33,44),
+    Color(218,232,250),
+    Color(108,119,134),
+    Color(97,108,123),
+    Color(26,35,48),
+    Color(23,34,48),
+    Color(41,77,120),
+    Color(39,88,149),
+    Color(191,220,255),
+    Color(75,151,102),
+    Color(92,178,116),
+    Color(104,190,115),
+    Color(110,29,48),
+    Color(218,63,88),
+    Color(237,75,96),
+    Color(255,164,177),
+    Color(255,181,189),
+    Color(225,176,69),
+    Color(23,31,42),
+    Color(188,132,37),
+    Color(237,187,73),
+    Color(171,119,30),
+    Color(255,218,122),
+    Color(255,223,137),
+    Color(116,170,237),
+    Color(11,21,36),
+    Color(202,225,255),
+    Color(81,132,197),
+    Color(223,238,255),
+    Color(30,70,124),
+    Color(104,175,255),
+    Color(166,207,255),
+    Color(212,235,255),
+    Color(177,214,255),
+    Color(32,44,60),
+    Color(26,35,47),
+    Color(149,193,250),
+    Color(38,87,58),
+    Color(27,37,51),
+    Color(40,120,88),
+    Color(151,52,65),
+    Color(27,39,57),
+    Color(57,82,116),
+    Color(14,23,35),
+    Color(37,55,79),
+    Color(55,73,98),
+    Color(53,72,96),
+    Color(235,244,255),
+    Color(37,57,81),
+    Color(0,0,0),
+    Color(5,9,14),
+    Color(43,101,174),
+    Color(22,33,48),
+    Color(36,48,65),
+    Color(49,66,88),
+    Color(59,22,31),
+    Color(237,89,99),
+    Color(255,199,202),
+    Color(65,138,231),
+    Color(40,66,102)
+}
+local shellMesh, shellMaterial, shellEntity, shellBuild
+local meshReady, nextBuild = false, 0
+local function hasVisualBudget()
+    return not cpuAverage or not cpuMax or cpuAverage() < cpuMax()*0.65
+end
+hook.add("think", "neon_cabinet", function()
+    local now = timer.curtime()
+    if meshReady or now < nextBuild or not hasVisualBudget() then return end
+    nextBuild = now + 1
+    local ok, err = pcall(function()
+        if not shellMesh and not shellBuild then
+            shellBuild = coroutine.wrap(function()
+                local black, grey = palette[1], palette[2]
+                local blue, pale = palette[3], palette[4]
+                local boxes = {
+                    {Vector(0,0,3),Vector(48,40,6),black},
+                    {Vector(0,16,47),Vector(46,6,88),black},
+                    {Vector(-20,0,46),Vector(7,38,86),grey},
+                    {Vector(20,0,46),Vector(7,38,86),grey},
+                    {Vector(0,0,88),Vector(47,38,8),black},
+                    -- Upper screen cassette and lower game detail panel.
+                    {Vector(-17.5,-20,64),Vector(2,3,35),blue},
+                    {Vector(17.5,-20,64),Vector(2,3,35),blue},
+                    {Vector(0,-20,46.5),Vector(37,3,2),blue},
+                    {Vector(0,-20,81.5),Vector(37,3,2),blue},
+                    {Vector(0,-19,25),Vector(39,2,38),grey},
+                    {Vector(0,-20.25,25),Vector(35,0.5,34),black},
+                    {Vector(0,-20.6,7),Vector(37,0.6,0.8),blue},
+                    {Vector(-22.8,-15,45),Vector(0.7,0.8,73),blue},
+                    {Vector(22.8,-15,45),Vector(0.7,0.8,73),blue}
+                }
+                local function detail(x,y,z,w,d,h,tint)
+                    boxes[#boxes+1]={Vector((x-22)*0.85,y,7+(z-26)*0.62),Vector(w*0.85,d,h*0.62),tint}
+                end
+
+                -- Raised maze badge and a yellow joystick on the control panel.
+                detail(22,-22,63,26,2,3,blue)
+                detail(10,-22,54,3,2,20,blue)
+                detail(34,-22,54,3,2,20,blue)
+                detail(22,-22,46,26,2,3,blue)
+                detail(22,-23,55,6,4,6,pale)
+                local vertices = {}
+                local faces = {{1,2,3,4},{8,7,6,5},{5,6,2,1},{6,7,3,2},{7,8,4,3},{8,5,1,4}}
+                for boxIndex, box in ipairs(boxes) do
+                    local center, half, tint = box[1], box[2]/2, box[3]
+                    local x,y,z=half.x,half.y,half.z
+                    local corners={Vector(-x,-y,-z),Vector(x,-y,-z),Vector(x,y,-z),Vector(-x,y,-z),
+                        Vector(-x,-y,z),Vector(x,-y,z),Vector(x,y,z),Vector(-x,y,z)}
+                    for i, corner in ipairs(corners) do
+                        local p = center+corner
+                        corners[i] = cabinetPoint(p.x,p.y,p.z)*MACHINE_SCALE
+                    end
+                    for side, face in ipairs(faces) do
+                        local shade=side==2 and 1 or (side==3 and 0.95 or 0.78)
+                        local color=Color(tint.r*shade,tint.g*shade,tint.b*shade)
+                        for _, index in ipairs({face[1],face[2],face[3],face[1],face[3],face[4]}) do
+                            vertices[#vertices+1]={pos=corners[index],u=0,v=0,color=color}
+                        end
+                    end
+                    if boxIndex%5 == 0 then coroutine.yield() end
+                end
+                shellMesh=mesh.createFromTable(vertices,true)
+            end)
+        end
+        if shellBuild then
+            shellBuild()
+            if not shellMesh then nextBuild = now; return end
+            shellBuild = nil
+        end
+        if not shellEntity and hologram.canSpawn and not hologram.canSpawn() then return end
+        if not shellMaterial then
+            shellMaterial=material.create("UnlitGeneric")
+            shellMaterial:setTexture("$basetexture","models/debug/debugwhite")
+            shellMaterial:setInt("$flags",16)
+            shellMaterial:recompute()
+        end
+        if not shellEntity then
+            shellEntity=hologram.create(chip():getPos(),chip():getAngles(),
+                "models/hunter/blocks/cube025x025x025.mdl",Vector(1,1,1))
+        end
+        shellEntity:setRenderBounds(cabinetPoint(-25,-27,0),cabinetPoint(25,20,94))
+        shellEntity:setMeshMaterial(shellMaterial)
+        shellEntity:setMesh(shellMesh)
+        shellEntity:setParent(chip())
+        meshReady=true
+        hook.remove("think","neon_cabinet")
+    end)
+    if not ok then
+        shellBuild = nil
+        local message=type(err)=="table" and tostring(err.message or err.msg) or tostring(err)
+        if not message:lower():find("burst",1,true) then
+            hook.remove("think","neon_cabinet")
+            print("Arcade cabinet visuals: "..message)
+        end
+    end
+end)
+
+-- All game state is personal and client-local. The server only creates the cabinet.
+if setupPermissionRequest then
+    setupPermissionRequest({"input","render.hud","enablehud"},"Maze Chase keyboard controls",true)
+end
+local SIZE, TILE, LEFT, TOP = 19, 20, 66, 86
+local directions={{1,0},{0,1},{-1,0},{0,-1}}
+local yellow, white = Color(255,215,42), Color(235,243,255)
+local ghostColors={Color(251,75,100),Color(255,159,207),Color(64,219,231),Color(255,166,68)}
+local titleFont=render.createFont("Arial",28,800)
+local uiFont=render.createFont("Arial",16,700)
+local tinyFont=render.createFont("Arial",12,600)
+local game, best, active, nextUse = nil, 0, false, 0
+local lastTick=timer.curtime()
+local function key(x,y) return (y-1)*SIZE+x end
+local function walk(g,x,y)
+    return x>=1 and x<=SIZE and y>=1 and y<=SIZE and g.maze[key(x,y)]==true
+end
+-- Seeded depth-first maze, then extra passages remove most dead ends.
+-- Uses a private generator so other chips cannot alter this maze's layout.
+local function buildMaze(level)
+    local g={maze={},pellets={},remaining=0}
+    local seed=731+level*97
+    local function random(n)
+        seed=(seed*48271)%2147483647;return seed%n+1
+    end
+    local visited,stack={},{{2,2}}
+    visited[key(2,2)]=true;g.maze[key(2,2)]=true
+    while #stack>0 do
+        local cell=stack[#stack];local candidates={}
+        for _,d in ipairs(directions) do
+            local x,y=cell[1]+d[1]*2,cell[2]+d[2]*2
+            if x>=2 and x<SIZE and y>=2 and y<SIZE and not visited[key(x,y)] then
+                candidates[#candidates+1]={x,y,d}
+            end
+        end
+        if #candidates==0 then table.remove(stack)
+        else
+            local c=candidates[random(#candidates)]
+            g.maze[key(cell[1]+c[3][1],cell[2]+c[3][2])]=true
+            g.maze[key(c[1],c[2])]=true;visited[key(c[1],c[2])]=true
+            stack[#stack+1]={c[1],c[2]}
+        end
+    end
+    for y=2,SIZE-1 do for x=2,SIZE-1 do
+        if not g.maze[key(x,y)] and (x%2~=y%2) and random(3)<=2 then
+            g.maze[key(x,y)]=true
+        end
+    end end
+    for y=2,SIZE-1 do for x=2,SIZE-1 do
+        if walk(g,x,y) then
+            g.pellets[key(x,y)]=1;g.remaining=g.remaining+1
+        end
+    end end
+    for _,p in ipairs({{2,2},{18,2},{2,18},{18,18}}) do g.pellets[key(p[1],p[2])]=2 end
+    return g
+end
+local function cue(path,pitch,volume)
+    if sound.canEmitSound and not sound.canEmitSound() then return end
+    pcall(sound.emitSound,path,chip():getPos(),60,pitch or 100,volume or 0.15)
+end
+local function nearby() return (player():getPos()-chip():getPos()):getLength()<=240 end
+local function control(enabled)
+    active=enabled
+    pcall(enableHud,player(),enabled)
+    if not enabled and game then game.paused=true end
+end
+local function resetActors(g)
+    g.px,g.py,g.dir,g.wanted=10,18,3,3
+    g.ghosts={}
+    for i,p in ipairs({{2,2},{18,2},{2,10},{18,10}}) do
+        g.ghosts[i]={x=p[1],y=p[2],homeX=p[1],homeY=p[2],dir=2,respawn=0}
+    end
+    g.power,g.chain,g.moveClock,g.ghostClock,g.ready=0,0,0,0,1.5
+end
+local function newLevel(level,score,lives,extra)
+    local g=buildMaze(level)
+    g.level,g.score,g.lives,g.extra=level,score or 0,lives or 3,extra or false
+    g.paused=false;g.over=false
+    resetActors(g)
+    local spawn=key(g.px,g.py)
+    if g.pellets[spawn] then g.pellets[spawn]=nil;g.remaining=g.remaining-1 end
+    game=g
+    return g
+end
+local function addScore(g,points)
+    g.score=g.score+points;best=math.max(best,g.score)
+    if not g.extra and g.score>=10000 then
+        g.extra=true;g.lives=g.lives+1;cue("buttons/button9.wav",120)
+    end
+end
+local function collide(g)
+    for _,ghost in ipairs(g.ghosts) do
+        if ghost.respawn<=0 and ghost.x==g.px and ghost.y==g.py then
+            if g.power>0 then
+                g.chain=g.chain+1;addScore(g,200*2^math.min(3,g.chain-1))
+                ghost.x,ghost.y=ghost.homeX,ghost.homeY;ghost.respawn=2
+                cue("buttons/button15.wav",140)
+            else
+                g.lives=g.lives-1;cue("buttons/button10.wav",80)
+                if g.lives<=0 then g.over=true else resetActors(g) end
+                return true
+            end
+        end
+    end
+    return false
+end
+local function playerStep(g)
+    local d=directions[g.wanted]
+    if walk(g,g.px+d[1],g.py+d[2]) then g.dir=g.wanted end
+    d=directions[g.dir]
+    if walk(g,g.px+d[1],g.py+d[2]) then g.px,g.py=g.px+d[1],g.py+d[2] end
+    local tile=key(g.px,g.py);local pellet=g.pellets[tile]
+    if pellet then
+        g.pellets[tile]=nil;g.remaining=g.remaining-1
+        addScore(g,pellet==2 and 50 or 10)
+        if pellet==2 then
+            g.power=7;g.chain=0;cue("buttons/button17.wav",110)
+        end
+    end
+    return collide(g)
+end
+-- Breadth-first distances give the chaser a real route around walls.
+local function distances(g,tx,ty)
+    if not walk(g,tx,ty) then tx,ty=g.px,g.py end
+    local dist={[key(tx,ty)]=0};local queue={{tx,ty}};local head=1
+    while head<=#queue do
+        local p=queue[head];head=head+1
+        for _,d in ipairs(directions) do
+            local x,y=p[1]+d[1],p[2]+d[2];local id=key(x,y)
+            if walk(g,x,y) and not dist[id] then
+                dist[id]=dist[key(p[1],p[2])]+1;queue[#queue+1]={x,y}
+            end
+        end
+    end
+    return dist
+end
+local function ghostStep(g)
+    for i,ghost in ipairs(g.ghosts) do
+        if ghost.respawn<=0 then
+            local tx,ty=g.px,g.py
+            local dir=directions[g.dir]
+            if i==2 then tx,ty=tx+dir[1]*4,ty+dir[2]*4
+            elseif i==3 then tx,ty=20-tx,20-ty
+            elseif i==4 and math.abs(tx-ghost.x)+math.abs(ty-ghost.y)<6 then tx,ty=18,2 end
+            local dist=distances(g,tx,ty)
+            local choices={}
+            for n,d in ipairs(directions) do
+                if walk(g,ghost.x+d[1],ghost.y+d[2]) then choices[#choices+1]=n end
+            end
+            local chosen,value=nil,nil
+            for _,n in ipairs(choices) do
+                -- Reversing is allowed at a dead end, or while frightened.
+                if #choices==1 or g.power>0 or n~=(ghost.dir+1)%4+1 then
+                    local d=directions[n];local v=dist[key(ghost.x+d[1],ghost.y+d[2])] or 999
+                    if g.power>0 then v=-v end
+                    if not value or v<value then chosen,value=n,v end
+                end
+            end
+            if chosen then
+                local d=directions[chosen];ghost.x,ghost.y,ghost.dir=ghost.x+d[1],ghost.y+d[2],chosen
+            end
+            if collide(g) then return true end
+        end
+    end
+    return false
+end
+local function advance(dt)
+    local g=game
+    if not g or g.over or g.paused then return end
+    if g.ready>0 then g.ready=math.max(0,g.ready-dt);return end
+    g.power=math.max(0,g.power-dt)
+    for _,ghost in ipairs(g.ghosts) do ghost.respawn=math.max(0,ghost.respawn-dt) end
+    g.moveClock=g.moveClock+dt;g.ghostClock=g.ghostClock+dt
+    local speed=math.max(0.105,0.155-(g.level-1)*0.006)
+    if g.moveClock>=speed then
+        g.moveClock=g.moveClock-speed
+        if playerStep(g) or g.over then return end
+        if g.remaining==0 then
+            addScore(g,500);newLevel(g.level+1,g.score,g.lives,g.extra)
+            cue("buttons/button9.wav",130);return
+        end
+    end
+    local ghostSpeed=math.max(0.13,0.23-(g.level-1)*0.012)*(g.power>0 and 1.6 or 1)
+    if g.ghostClock>=ghostSpeed then
+        g.ghostClock=g.ghostClock-ghostSpeed;ghostStep(g)
+    end
+end
+hook.add("think","maze_tick",function()
+    local now=timer.curtime();local dt=math.min(0.2,math.max(0,now-lastTick));lastTick=now
+    if not nearby() then if active then control(false) end;return end
+    -- Small fixed slices retain collisions even when the frame rate drops.
+    while dt>0 do local slice=math.min(0.025,dt);advance(slice);dt=dt-slice end
+end)
+local function startOrResume()
+    if not game or game.over then newLevel(1) else game.paused=false end
+    control(true)
+end
+hook.add("starfallused","maze_use",function(user,screen)
+    if user~=player() or not screen or not screen:isValid() or not nearby() then return end
+    if timer.curtime()<nextUse then return end
+    nextUse=timer.curtime()+0.25
+    local x,y=render.cursorPos(user,screen)
+    if x and y and y>=472 and y<=506 and game and not game.over then
+        game.wanted=math.max(1,math.min(4,math.floor((x-66)/95)+1))
+        game.paused=false
+    else startOrResume() end
+end)
+hook.add("inputPressed","maze_keys",function(k)
+    if not active or not nearby() or not game then return end
+    if k==KEY.H then control(false);return end
+    if k==KEY.P then game.paused=not game.paused;return end
+    if k==KEY.ENTER and game.over then startOrResume();return end
+    if k==KEY.RIGHT or k==KEY.D then game.wanted=1
+    elseif k==KEY.DOWN or k==KEY.S then game.wanted=2
+    elseif k==KEY.LEFT or k==KEY.A then game.wanted=3
+    elseif k==KEY.UP or k==KEY.W then game.wanted=4 end
+end)
+hook.add("removed","maze_cleanup",function() if active then control(false) end end)
+local function rect(x,y,w,h,c) render.setColor(c);render.drawRect(x,y,w,h) end
+local function circle(x,y,r,c) render.setColor(c);render.drawFilledCircle(x,y,r) end
+local function text(x,y,s,c,font,align)
+    render.setColor(c or white);render.setFont(font or uiFont);render.drawText(x,y,s,align or 0)
+end
+local function center(x,y) return LEFT+(x-0.5)*TILE,TOP+(y-0.5)*TILE end
+local function drawGhost(g,ghost,i)
+    local x,y=center(ghost.x,ghost.y)
+    local c=ghostColors[i]
+    if g.power>0 and ghost.respawn<=0 then
+        c=(g.power<2 and math.floor(timer.curtime()*7)%2==0) and white or Color(66,83,233)
+    end
+    if ghost.respawn<=0 then
+        circle(x,y-2,8,c);rect(x-8,y-2,16,9,c)
+        for n=-1,1 do circle(x+n*5,y+6,2.5,c) end
+    end
+    local d=directions[ghost.dir]
+    for _,offset in ipairs({-3,3}) do
+        circle(x+offset,y-3,3,white);circle(x+offset+d[1],y-3+d[2],1.5,Color(20,31,70))
+    end
+end
+hook.add("render","maze_screen",function()
+    rect(0,0,512,512,Color(5,7,19))
+    text(256,10,"NEON MAZE CHASE",yellow,titleFont,1)
+    text(66,46,"SCORE "..(game and game.score or 0),white)
+    text(446,46,"BEST "..best,yellow,uiFont,2)
+    text(66,67,"LEVEL "..(game and game.level or 1),white,tinyFont)
+    text(446,67,"LIVES "..(game and game.lives or 3),white,tinyFont,2)
+    local g=game
+    if g then
+        for y=1,SIZE do for x=1,SIZE do
+            local cx,cy=center(x,y);local id=key(x,y)
+            if not walk(g,x,y) then
+                rect(cx-9,cy-9,18,18,Color(39,72,184))
+                rect(cx-6,cy-6,12,12,Color(10,18,56))
+            elseif g.pellets[id]==1 then circle(cx,cy,2,Color(255,218,174))
+            elseif g.pellets[id]==2 then circle(cx,cy,4+math.sin(timer.curtime()*7),yellow) end
+        end end
+        local x,y=center(g.px,g.py)
+        circle(x,y,8,yellow)
+        -- Animated open mouth follows the movement direction.
+        local d=directions[g.dir];local bite=3+math.sin(timer.curtime()*16)*2
+        for n=2,9 do
+            if d[1]~=0 then rect(x+d[1]*n-1,y-bite*n/9,2,2*bite*n/9,Color(5,7,19))
+            else rect(x-bite*n/9,y+d[2]*n-1,2*bite*n/9,2,Color(5,7,19)) end
+        end
+        for i,ghost in ipairs(g.ghosts) do drawGhost(g,ghost,i) end
+        if g.power>0 then text(256,67,"POWER "..string.format("%.1f",g.power),yellow,tinyFont,1) end
+    end
+    if not g or g.over or g.paused or g.ready>0 then
+        rect(78,207,356,120,Color(7,10,28))
+        text(256,222,not g and "E / START GAME" or g.over and "GAME OVER" or g.paused and "PAUSED" or "GET READY!",yellow,titleFont,1)
+        text(256,261,not g and "Eat pellets. Avoid the four ghosts." or g.over and "E or ENTER / PLAY AGAIN" or g.paused and "E on screen / RESUME" or "Power pellets let you eat ghosts!",white,uiFont,1)
+        text(256,291,"ARROWS / WASD   |   P: pause   H: leave",white,tinyFont,1)
+    end
+    for i,label in ipairs({"RIGHT >","DOWN v","< LEFT","UP ^"}) do
+        rect(66+(i-1)*95,474,91,25,Color(25,34,72))
+        text(111+(i-1)*95,481,label,yellow,tinyFont,1)
+    end
+    text(256,502,"E: SCREEN CONTROLS / MAXWELL THE CAT / v"..CHIP_VERSION,white,tinyFont,1)
+end)
